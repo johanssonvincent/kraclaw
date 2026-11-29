@@ -32,6 +32,9 @@ type groupRegisteredMsg struct {
 type channelOutputMsg struct {
 	msg *kraclawv1.InboundMessage
 	err error
+	// seq identifies the inbound stream that produced this message; results
+	// from a stream that has since been superseded are dropped.
+	seq uint64
 }
 
 type inputSentMsg struct {
@@ -39,9 +42,13 @@ type inputSentMsg struct {
 }
 
 type streamOpenedMsg struct {
-	stream kraclawv1.ChannelService_StreamInboundClient
-	cancel context.CancelFunc
-	err    error
+	// chatJID is the group the stream was opened for, and seq the generation
+	// counter of that open attempt. Both are needed to recognise a stream that
+	// finished opening after the user left the chat.
+	chatJID string
+	seq     uint64
+	stream  kraclawv1.ChannelService_StreamInboundClient
+	err     error
 }
 
 func (m model) registerGroupCmd(name, provider, modelID string) tea.Cmd {
@@ -82,31 +89,62 @@ func (m model) registerGroupCmd(name, provider, modelID string) tea.Cmd {
 	}
 }
 
-func (m model) openInboundStreamCmd(chatJID string) tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithCancel(context.Background())
+// startInboundStream supersedes any stream already armed or open for this model
+// and returns the command that opens a new one for chatJID.
+//
+// The generation counter (streamSeq) is what makes a late result identifiable:
+// the open call can resolve long after the user pressed esc or picked another
+// group, and applying that result would install a stream for the wrong chat
+// (its messages then land in the transcript of whatever chat is on screen).
+func (m model) startInboundStream(chatJID string) (model, tea.Cmd) {
+	if m.chatCancel != nil {
+		m.chatCancel()
+	}
 
+	m.streamSeq++
+	m.inboundStream = nil
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m.chatCancel = cancel
+
+	return m, m.openInboundStreamCmd(ctx, chatJID, m.streamSeq)
+}
+
+// cancelInboundStream tears down the current stream and invalidates any open
+// attempt still in flight.
+func (m model) cancelInboundStream() model {
+	if m.chatCancel != nil {
+		m.chatCancel()
+		m.chatCancel = nil
+	}
+
+	m.streamSeq++
+	m.inboundStream = nil
+
+	return m
+}
+
+func (m model) openInboundStreamCmd(ctx context.Context, chatJID string, seq uint64) tea.Cmd {
+	return func() tea.Msg {
 		stream, err := m.api.channels.StreamInbound(ctx, &kraclawv1.StreamInboundRequest{
 			ChatJid: chatJID,
 		})
 		if err != nil {
-			cancel()
-
-			return streamOpenedMsg{err: err}
+			return streamOpenedMsg{chatJID: chatJID, seq: seq, err: err}
 		}
 
-		return streamOpenedMsg{stream: stream, cancel: cancel}
+		return streamOpenedMsg{chatJID: chatJID, seq: seq, stream: stream}
 	}
 }
 
-func readInboundCmd(stream kraclawv1.ChannelService_StreamInboundClient) tea.Cmd {
+func readInboundCmd(stream kraclawv1.ChannelService_StreamInboundClient, seq uint64) tea.Cmd {
 	return func() tea.Msg {
 		msg, err := stream.Recv()
 		if err != nil {
-			return channelOutputMsg{err: err}
+			return channelOutputMsg{err: err, seq: seq}
 		}
 
-		return channelOutputMsg{msg: msg}
+		return channelOutputMsg{msg: msg, seq: seq}
 	}
 }
 
@@ -201,7 +239,11 @@ func (m model) updateChat(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.chatMessages = nil
 				m.chatModel = ""
 
-				return m, m.openInboundStreamCmd(g.JID)
+				var streamCmd tea.Cmd
+
+				m, streamCmd = m.startInboundStream(g.JID)
+
+				return m, streamCmd
 			}
 
 			return m, nil
@@ -331,6 +373,10 @@ func (m model) updateChat(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "ctrl+c":
 			return m, tea.Quit
 		case "esc":
+			// Leaving while the stream is still opening must abandon the open
+			// attempt; otherwise it can resolve later and drag the model back
+			// into chatting for a group the user already left.
+			m = m.cancelInboundStream()
 			m.chatState = chatStateSelectGroup
 
 			return m, nil
@@ -377,14 +423,10 @@ func (m model) updateChat(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.chatWaitingForAgent = false
 			m.modelPicker.Open = false
 			m.modelPicker.Loading = false
+			// Cancel and invalidate the stream so a read already in flight
+			// cannot report its disconnect into whatever chat is opened next.
+			m = m.cancelInboundStream()
 			m.chatInput.Blur()
-
-			if m.chatCancel != nil {
-				m.chatCancel()
-				m.chatCancel = nil
-			}
-
-			m.inboundStream = nil
 
 			return m, nil
 		case "enter":

@@ -241,15 +241,19 @@ type model struct {
 	eventStream kraclawv1.AdminService_StreamEventsClient
 
 	// Chat tab state
-	chatState           chatState
-	chatGroupCursor     int
-	chatGroup           *GroupInfo
-	chatMessages        []chatMessage
-	chatInput           textarea.Model
-	chatViewport        viewport.Model
-	chatErr             error
-	chatCancel          context.CancelFunc
-	inboundStream       kraclawv1.ChannelService_StreamInboundClient
+	chatState       chatState
+	chatGroupCursor int
+	chatGroup       *GroupInfo
+	chatMessages    []chatMessage
+	chatInput       textarea.Model
+	chatViewport    viewport.Model
+	chatErr         error
+	chatCancel      context.CancelFunc
+	inboundStream   kraclawv1.ChannelService_StreamInboundClient
+	// streamSeq is the generation counter of the current inbound stream. A
+	// result tagged with an older value belongs to a stream the user already
+	// left (esc, or picking another group) and must be ignored.
+	streamSeq           uint64
 	chatRegInput        textinput.Model
 	chatModel           string
 	chatWaitingForAgent bool
@@ -828,10 +832,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chatMessages = nil
 		m.chatModel = ""
 
-		return m, tea.Batch(m.fetchGroups(), m.openInboundStreamCmd(g.JID))
+		var streamCmd tea.Cmd
+
+		m, streamCmd = m.startInboundStream(g.JID)
+
+		return m, tea.Batch(m.fetchGroups(), streamCmd)
 
 	case streamOpenedMsg:
+		// A stream that resolved after the user left this chat (esc, another
+		// group) must not be installed: its messages would land in whatever
+		// transcript is on screen now.
+		if msg.seq != m.streamSeq || m.chatState != chatStateConnecting ||
+			m.chatGroup == nil || (msg.chatJID != "" && msg.chatJID != m.chatGroup.JID) {
+			return m, nil
+		}
+
 		if msg.err != nil {
+			m.chatCancel = nil
 			m.chatErr = msg.err
 			m.chatWaitingForAgent = false
 			m.chatState = chatStateSelectGroup
@@ -840,15 +857,21 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		m.inboundStream = msg.stream
-		m.chatCancel = msg.cancel
 		m.chatState = chatStateChatting
 		m.chatErr = nil
 		m.chatInput.Focus()
 		m = m.applyLayout()
 
-		return m, readInboundCmd(msg.stream)
+		return m, readInboundCmd(msg.stream, msg.seq)
 
 	case channelOutputMsg:
+		// Output from a stream that has been superseded belongs to a chat the
+		// user already left; applying it would append to the wrong transcript
+		// and, on a disconnect, clear the stream that is now live.
+		if msg.seq != m.streamSeq {
+			return m, nil
+		}
+
 		if msg.err != nil {
 			m.chatWaitingForAgent = false
 			if !errors.Is(msg.err, io.EOF) && status.Code(msg.err) != codes.Canceled {
@@ -925,7 +948,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.inboundStream != nil {
-			return m, readInboundCmd(m.inboundStream)
+			return m, readInboundCmd(m.inboundStream, m.streamSeq)
 		}
 
 		return m, nil
