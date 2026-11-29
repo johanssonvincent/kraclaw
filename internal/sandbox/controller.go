@@ -581,6 +581,14 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 	return sb, nil
 }
 
+// sandboxToStatus maps a Sandbox resource to a SandboxStatus.
+//
+// Terminal state comes from the operator's dedicated Finished condition, whose
+// reasons are PodSucceeded/PodFailed. The Ready condition only ever reports
+// readiness (reason DependenciesReady/DependenciesNotReady), so keying terminal
+// state off Ready meant a finished sandbox was reported as pending for its whole
+// life: CleanupOrphans never deleted it, HasActiveSandbox counted it as active
+// forever, and the group was never marked inactive.
 func sandboxToStatus(sandbox *agentsandboxv1alpha1.Sandbox) *SandboxStatus {
 	s := &SandboxStatus{
 		Name:  sandbox.Name,
@@ -588,21 +596,36 @@ func sandboxToStatus(sandbox *agentsandboxv1alpha1.Sandbox) *SandboxStatus {
 		State: StatePending,
 	}
 
-	for _, cond := range sandbox.Status.Conditions {
-		if cond.Type == string(agentsandboxv1alpha1.SandboxConditionReady) {
+	var finished *metav1.Condition
+
+	for i := range sandbox.Status.Conditions {
+		cond := &sandbox.Status.Conditions[i]
+
+		switch cond.Type {
+		case string(agentsandboxv1alpha1.SandboxConditionReady):
 			if cond.Status == metav1.ConditionTrue {
 				s.State = StateRunning
 				t := cond.LastTransitionTime.Time
 				s.StartTime = &t
-			} else if cond.Reason == "Succeeded" {
-				s.State = StateCompleted
-				t := cond.LastTransitionTime.Time
-				s.EndTime = &t
-			} else if cond.Reason == "Failed" {
-				s.State = StateFailed
-				t := cond.LastTransitionTime.Time
-				s.EndTime = &t
 			}
+		case string(agentsandboxv1alpha1.SandboxConditionFinished):
+			finished = cond
+		}
+	}
+
+	// Applied after the loop so condition ordering cannot let Ready overwrite a
+	// terminal state.
+	if finished != nil && finished.Status == metav1.ConditionTrue {
+		switch finished.Reason {
+		case agentsandboxv1alpha1.SandboxReasonPodSucceeded:
+			s.State = StateCompleted
+		case agentsandboxv1alpha1.SandboxReasonPodFailed:
+			s.State = StateFailed
+		}
+
+		if s.State == StateCompleted || s.State == StateFailed {
+			t := finished.LastTransitionTime.Time
+			s.EndTime = &t
 		}
 	}
 
