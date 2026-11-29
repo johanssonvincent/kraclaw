@@ -1,8 +1,13 @@
 package telegram
 
 import (
+	"context"
 	"log/slog"
+	"sync"
 	"testing"
+
+	tgmodels "github.com/go-telegram/bot/models"
+	"github.com/johanssonvincent/kraclaw/internal/channel"
 )
 
 func TestOwnsJID(t *testing.T) {
@@ -103,4 +108,45 @@ func TestBotIDAssignment(t *testing.T) {
 	// Test that Connect method sets botID (this would require mocking the GetMe call)
 	// For now, just verify the field exists
 	_ = tg
+}
+
+// TestHandleUpdate_BotIDReadIsSynchronised exercises the concurrent access that
+// happens in production: Connect starts the update loop and only then stores the
+// bot's own ID from GetMe. Run under -race, an unsynchronised read of botID in
+// handleUpdate is reported as a data race.
+func TestHandleUpdate_BotIDReadIsSynchronised(t *testing.T) {
+	tg := New("fake-token", channel.ChannelConfig{})
+
+	var wg sync.WaitGroup
+
+	wg.Add(2)
+
+	// Writer mirrors Connect storing the result of GetMe.
+	go func() {
+		defer wg.Done()
+
+		for i := 1; i <= 1000; i++ {
+			tg.mu.Lock()
+			tg.botID = int64(i)
+			tg.mu.Unlock()
+		}
+	}()
+
+	// Reader mirrors the update loop filtering out the bot's own messages.
+	go func() {
+		defer wg.Done()
+
+		update := &tgmodels.Update{
+			Message: &tgmodels.Message{
+				Chat: tgmodels.Chat{ID: 42},
+				From: &tgmodels.User{ID: 7, IsBot: true},
+			},
+		}
+
+		for i := 0; i < 1000; i++ {
+			tg.handleUpdate(context.Background(), nil, update)
+		}
+	}()
+
+	wg.Wait()
 }
