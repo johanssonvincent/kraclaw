@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -146,7 +147,38 @@ type Group struct {
 	IsMain          bool
 }
 
-// Validate checks that required Group fields are set.
+// groupFolderMaxLen is the Kubernetes label-value limit. A group folder is used
+// verbatim as the value of the labelGroup label that selects a group's Sandbox
+// resources, so a longer value is rejected by the API server.
+const groupFolderMaxLen = 63
+
+// groupFolderRe matches exactly the characters a Kubernetes label value allows:
+// alphanumeric at both ends, with [A-Za-z0-9_.-] in between. It is deliberately
+// narrower than "anything but a separator", because the same string is also a
+// single element of the sessions/groups PVC path (the agent container's
+// SubPathExpr) and an unquoted shell word in the init container's `mkdir -p`,
+// where spaces, globs and command substitutions are split and expanded.
+var groupFolderRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$`)
+
+// validateGroupFolder rejects folders that register successfully but can never
+// run: a folder like "Team Alpha" passes the old non-empty check, then fails
+// every sandbox creation with an opaque 422 from the Kubernetes API server,
+// leaving the group listed and permanently un-runnable.
+func validateGroupFolder(folder string) error {
+	if len(folder) > groupFolderMaxLen {
+		return fmt.Errorf("group folder %q is %d characters, the maximum is %d",
+			folder, len(folder), groupFolderMaxLen)
+	}
+
+	if !groupFolderRe.MatchString(folder) {
+		return fmt.Errorf("group folder %q must be a label-safe name: letters, digits, '.', '_' or '-', starting and ending with a letter or digit", folder)
+	}
+
+	return nil
+}
+
+// Validate checks that required Group fields are set and that the folder is
+// usable as a label value and path element downstream.
 func (g *Group) Validate() error {
 	if g.JID == "" {
 		return fmt.Errorf("group JID is required")
@@ -154,6 +186,10 @@ func (g *Group) Validate() error {
 
 	if g.Folder == "" {
 		return fmt.Errorf("group folder is required")
+	}
+
+	if err := validateGroupFolder(g.Folder); err != nil {
+		return err
 	}
 
 	if g.RequiresTrigger && g.TriggerPattern == "" {
