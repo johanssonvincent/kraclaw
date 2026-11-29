@@ -134,11 +134,12 @@ func TestWaitingStateTransitions(t *testing.T) {
 func TestStreamOpenedReflowsChatComposerIntoView(t *testing.T) {
 	m := initialModel("test", &apiClient{channels: &mockChannelClient{}})
 	m.chatGroup = &GroupInfo{JID: "chat:test", Name: "test"}
+	m.chatState = chatStateConnecting
 
 	updated, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
 	m = updated.(model)
 
-	updated, _ = m.Update(streamOpenedMsg{})
+	updated, _ = m.Update(streamOpenedMsg{chatJID: "chat:test"})
 	m = updated.(model)
 	out := m.View().Content
 	if !strings.Contains(out, "markdown · 0/4096") {
