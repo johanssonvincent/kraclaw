@@ -287,8 +287,15 @@ func TestWatchMapping_Lifecycle(t *testing.T) {
 		{
 			Type:               string(agentsandboxv1alpha1.SandboxConditionReady),
 			Status:             metav1.ConditionFalse,
-			Reason:             "Succeeded",
-			Message:            "sandbox succeeded",
+			Reason:             "DependenciesNotReady",
+			Message:            "Pod exists with phase: Succeeded",
+			LastTransitionTime: metav1.Now(),
+		},
+		{
+			Type:               string(agentsandboxv1alpha1.SandboxConditionFinished),
+			Status:             metav1.ConditionTrue,
+			Reason:             agentsandboxv1alpha1.SandboxReasonPodSucceeded,
+			Message:            "Pod completed successfully",
 			LastTransitionTime: metav1.Now(),
 		},
 	}
@@ -310,8 +317,15 @@ func TestWatchMapping_Lifecycle(t *testing.T) {
 		{
 			Type:               string(agentsandboxv1alpha1.SandboxConditionReady),
 			Status:             metav1.ConditionFalse,
-			Reason:             "Failed",
-			Message:            "sandbox failed",
+			Reason:             "DependenciesNotReady",
+			Message:            "Pod exists with phase: Failed",
+			LastTransitionTime: metav1.Now(),
+		},
+		{
+			Type:               string(agentsandboxv1alpha1.SandboxConditionFinished),
+			Status:             metav1.ConditionTrue,
+			Reason:             agentsandboxv1alpha1.SandboxReasonPodFailed,
+			Message:            "Pod failed",
 			LastTransitionTime: metav1.Now(),
 		},
 	}

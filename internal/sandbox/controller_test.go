@@ -322,10 +322,30 @@ func TestStopSandbox(t *testing.T) {
 }
 
 func TestSandboxToStatus_States(t *testing.T) {
+	finishTime := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	// The agent-sandbox operator reports terminal pods through the Finished
+	// condition (reason PodSucceeded/PodFailed) and leaves Ready at
+	// False/DependenciesNotReady. Fixtures must match what it actually emits.
+	finishedCondition := func(reason string, status metav1.ConditionStatus) metav1.Condition {
+		return metav1.Condition{
+			Type:               string(agentsandboxv1alpha1.SandboxConditionFinished),
+			Status:             status,
+			Reason:             reason,
+			LastTransitionTime: finishTime,
+		}
+	}
+	notReadyCondition := metav1.Condition{
+		Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
+		Status: metav1.ConditionFalse,
+		Reason: "DependenciesNotReady",
+	}
+
 	tests := []struct {
-		name     string
-		sandbox  agentsandboxv1alpha1.Sandbox
-		expected SandboxState
+		name        string
+		sandbox     agentsandboxv1alpha1.Sandbox
+		expected    SandboxState
+		wantEndTime bool
 	}{
 		{
 			name: "pending",
@@ -351,36 +371,62 @@ func TestSandboxToStatus_States(t *testing.T) {
 			expected: StateRunning,
 		},
 		{
-			name: "succeeded",
+			name: "finished succeeded",
 			sandbox: agentsandboxv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
 				Status: agentsandboxv1alpha1.SandboxStatus{
 					Conditions: []metav1.Condition{
-						{
-							Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
-							Status: metav1.ConditionFalse,
-							Reason: "Succeeded",
-						},
+						notReadyCondition,
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodSucceeded, metav1.ConditionTrue),
 					},
 				},
 			},
-			expected: StateCompleted,
+			expected:    StateCompleted,
+			wantEndTime: true,
 		},
 		{
-			name: "failed",
+			name: "finished failed",
 			sandbox: agentsandboxv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
 				Status: agentsandboxv1alpha1.SandboxStatus{
 					Conditions: []metav1.Condition{
+						notReadyCondition,
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodFailed, metav1.ConditionTrue),
+					},
+				},
+			},
+			expected:    StateFailed,
+			wantEndTime: true,
+		},
+		{
+			name: "finished condition wins over ready ordering",
+			sandbox: agentsandboxv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
+				Status: agentsandboxv1alpha1.SandboxStatus{
+					Conditions: []metav1.Condition{
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodSucceeded, metav1.ConditionTrue),
 						{
 							Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
-							Status: metav1.ConditionFalse,
-							Reason: "Failed",
+							Status: metav1.ConditionTrue,
 						},
 					},
 				},
 			},
-			expected: StateFailed,
+			expected:    StateCompleted,
+			wantEndTime: true,
+		},
+		{
+			name: "finished condition not true is not terminal",
+			sandbox: agentsandboxv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
+				Status: agentsandboxv1alpha1.SandboxStatus{
+					Conditions: []metav1.Condition{
+						notReadyCondition,
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodSucceeded, metav1.ConditionFalse),
+					},
+				},
+			},
+			expected: StatePending,
 		},
 	}
 
@@ -390,7 +436,56 @@ func TestSandboxToStatus_States(t *testing.T) {
 			if s.State != tt.expected {
 				t.Fatalf("expected state %q, got %q", tt.expected, s.State)
 			}
+
+			if tt.wantEndTime && s.EndTime == nil {
+				t.Fatal("expected EndTime to be set for a terminal sandbox")
+			}
 		})
+	}
+}
+
+func TestHasActiveSandbox_FinishedSandboxIsNotActive(t *testing.T) {
+	ctrl := newTestController()
+	ctx := context.Background()
+
+	// Shape emitted by the agent-sandbox operator once the agent pod exits.
+	finished := &agentsandboxv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kraclaw-agent-done-xyz789",
+			Namespace: "test-ns",
+			Labels: map[string]string{
+				labelManagedBy: managedByValue,
+				labelRole:      roleAgent,
+				labelGroup:     "finished-group",
+			},
+		},
+		Status: agentsandboxv1alpha1.SandboxStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
+					Status: metav1.ConditionFalse,
+					Reason: "DependenciesNotReady",
+				},
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+					Status: metav1.ConditionTrue,
+					Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
+				},
+			},
+		},
+	}
+
+	if err := ctrl.ctrlClient.Create(ctx, finished); err != nil {
+		t.Fatal(err)
+	}
+
+	active, err := ctrl.HasActiveSandbox(ctx, "finished-group")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if active {
+		t.Fatal("finished sandbox counted as active: the group is never marked inactive and the sandbox is never cleaned up")
 	}
 }
 
@@ -414,7 +509,12 @@ func TestCleanupOrphans(t *testing.T) {
 				{
 					Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 					Status: metav1.ConditionFalse,
-					Reason: "Succeeded",
+					Reason: "DependenciesNotReady",
+				},
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+					Status: metav1.ConditionTrue,
+					Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
 				},
 			},
 		},
@@ -502,7 +602,12 @@ func TestCleanupOrphans_IsNotFoundSkipped(t *testing.T) {
 				{
 					Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 					Status: metav1.ConditionFalse,
-					Reason: "Succeeded",
+					Reason: "DependenciesNotReady",
+				},
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+					Status: metav1.ConditionTrue,
+					Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
 				},
 			},
 		},
@@ -551,7 +656,12 @@ func TestCleanupOrphans_CleansTerminal(t *testing.T) {
 					{
 						Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 						Status: metav1.ConditionFalse,
-						Reason: "Succeeded",
+						Reason: "DependenciesNotReady",
+					},
+					{
+						Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+						Status: metav1.ConditionTrue,
+						Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
 					},
 				},
 			},
@@ -571,7 +681,12 @@ func TestCleanupOrphans_CleansTerminal(t *testing.T) {
 					{
 						Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 						Status: metav1.ConditionFalse,
-						Reason: "Failed",
+						Reason: "DependenciesNotReady",
+					},
+					{
+						Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+						Status: metav1.ConditionTrue,
+						Reason: agentsandboxv1alpha1.SandboxReasonPodFailed,
 					},
 				},
 			},
