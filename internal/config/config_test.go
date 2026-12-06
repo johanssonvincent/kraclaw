@@ -20,7 +20,10 @@ func validConfig() Config {
 			AgentImageAnthropic: "ghcr.io/test/anthropic:latest",
 		},
 		Queue: QueueConfig{
-			MaxConcurrent: 5,
+			MaxConcurrent:         5,
+			RateLimitTokensPerSec: 10,
+			MaxMessageSizeBytes:   32768,
+			MessageLimit:          500,
 		},
 		Channels: ChannelsConfig{
 			Timezone: "UTC",
@@ -376,5 +379,89 @@ func TestValidate_GroupTokenSecretAccepted(t *testing.T) {
 	cfg.Proxy.GroupTokenSecret = strings.Repeat("a", 32)
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// Queue settings that reach the message pipeline are rejected when they would
+// silently stop delivery: a zero-capacity token bucket drops every inbound
+// message, and LIMIT 0 makes every poll return nothing. Both used to start
+// cleanly and look like "the bot stopped answering".
+func TestValidate_QueueSettingsThatStopDelivery(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{
+			name:    "zero rate limit drops every message",
+			mutate:  func(c *Config) { c.Queue.RateLimitTokensPerSec = 0 },
+			wantErr: true,
+		},
+		{
+			name:    "negative rate limit drops every message",
+			mutate:  func(c *Config) { c.Queue.RateLimitTokensPerSec = -1 },
+			wantErr: true,
+		},
+		{
+			name:    "zero message limit never selects a row",
+			mutate:  func(c *Config) { c.Queue.MessageLimit = 0 },
+			wantErr: true,
+		},
+		{
+			name:    "negative message limit is not a valid LIMIT",
+			mutate:  func(c *Config) { c.Queue.MessageLimit = -5 },
+			wantErr: true,
+		},
+		{
+			name:    "negative message size is meaningless",
+			mutate:  func(c *Config) { c.Queue.MaxMessageSizeBytes = -1 },
+			wantErr: true,
+		},
+		{
+			name:    "zero message size keeps meaning disabled",
+			mutate:  func(c *Config) { c.Queue.MaxMessageSizeBytes = 0 },
+			wantErr: false,
+		},
+		{
+			name: "smallest usable values are accepted",
+			mutate: func(c *Config) {
+				c.Queue.RateLimitTokensPerSec = 1
+				c.Queue.MessageLimit = 1
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validConfig()
+			tt.mutate(&cfg)
+
+			err := cfg.Validate()
+
+			if tt.wantErr && err == nil {
+				t.Fatal("expected a validation error, got nil")
+			}
+
+			if !tt.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// The error has to name the environment variable: the operator reads it in a
+// crash-loop log, not next to docs.
+func TestValidate_QueueErrorNamesTheVariable(t *testing.T) {
+	cfg := validConfig()
+	cfg.Queue.RateLimitTokensPerSec = 0
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected a validation error, got nil")
+	}
+
+	if !strings.Contains(err.Error(), "RATE_LIMIT_TOKENS_PER_SEC") {
+		t.Fatalf("error does not name the variable: %v", err)
 	}
 }

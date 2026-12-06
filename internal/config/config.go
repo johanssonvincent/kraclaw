@@ -177,6 +177,23 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("MAX_CONCURRENT must be positive, got %d", c.Queue.MaxConcurrent)
 	}
 
+	// The three settings below are read at message-delivery time, where a bad
+	// value does not fail loudly: it silently stops the pipeline. Reject them
+	// here so a typo surfaces at startup with the variable's name instead of as
+	// "the bot stopped answering".
+	if c.Queue.RateLimitTokensPerSec <= 0 {
+		return fmt.Errorf("RATE_LIMIT_TOKENS_PER_SEC must be positive, got %d (the token bucket starts at capacity, so a non-positive value drops every inbound message)", c.Queue.RateLimitTokensPerSec)
+	}
+
+	if c.Queue.MessageLimit <= 0 {
+		return fmt.Errorf("MESSAGE_LIMIT must be positive, got %d (a poll selects LIMIT %d rows, so no message is ever delivered)", c.Queue.MessageLimit, c.Queue.MessageLimit)
+	}
+
+	// 0 is meaningful: the size check is skipped when the bound is zero.
+	if c.Queue.MaxMessageSizeBytes < 0 {
+		return fmt.Errorf("MAX_MESSAGE_SIZE_BYTES must not be negative, got %d (set 0 to disable the size check)", c.Queue.MaxMessageSizeBytes)
+	}
+
 	if c.K8s.AgentImageAnthropic == "" && c.K8s.AgentImageOpenAI == "" {
 		return fmt.Errorf("at least one agent image must be set (AGENT_IMAGE_ANTHROPIC or AGENT_IMAGE_OPENAI)")
 	}
