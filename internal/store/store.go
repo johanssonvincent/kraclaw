@@ -59,6 +59,11 @@ func (cc *ContainerConfig) Validate() error {
 			containerPath = mount.HostPath
 		}
 
+		if IsReservedSandboxMountPath(containerPath) {
+			return fmt.Errorf("container config: additional mount %d: container path %q is already mounted by the sandbox (reserved: %s)",
+				i, containerPath, strings.Join(SandboxReservedMountPaths, ", "))
+		}
+
 		if _, duplicate := seen[containerPath]; duplicate {
 			return fmt.Errorf("container config: additional mount %d: duplicate container path %q", i, containerPath)
 		}
@@ -104,6 +109,43 @@ func validateMountPath(field, value string) error {
 	}
 
 	return nil
+}
+
+// Container paths the sandbox always mounts. A group's additional mount may not
+// reuse one of them: the API server requires a container's mountPath values to
+// be unique (ValidateVolumeMounts reports `Invalid value: ...: must be unique`
+// for a duplicate), so such a group registers cleanly and then fails every
+// sandbox creation with an opaque 422 while the rest of the platform keeps
+// accepting messages for it — the same register-then-never-run failure
+// validateGroupFolder exists to prevent.
+//
+// internal/sandbox builds its own mounts from these constants, so the list and
+// the real mounts cannot drift apart.
+const (
+	SandboxWorkspaceMountPath = "/workspace"
+	SandboxConfigMountPath    = "/config"
+	SandboxHomeDir            = "/home/nonroot"
+	SandboxSessionMountPath   = SandboxHomeDir + "/.claude"
+)
+
+// SandboxReservedMountPaths lists every container path the sandbox mounts
+// itself. Additional mounts are compared exactly: a nested path such as
+// /workspace/assets is a legitimate extra mount and stays permitted.
+var SandboxReservedMountPaths = []string{
+	SandboxWorkspaceMountPath,
+	SandboxConfigMountPath,
+	SandboxSessionMountPath,
+}
+
+// IsReservedSandboxMountPath reports whether the sandbox already mounts path.
+func IsReservedSandboxMountPath(path string) bool {
+	for _, reserved := range SandboxReservedMountPaths {
+		if path == reserved {
+			return true
+		}
+	}
+
+	return false
 }
 
 // ValidateAllowedRoot reports whether the mount's host path sits inside one of
