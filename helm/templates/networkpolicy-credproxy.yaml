@@ -6,18 +6,33 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels: {{ include "kraclaw.labels" . | nindent 4 }}
 spec:
+  # The credential proxy runs in-process, so this policy selects the server pod
+  # itself (same labels as the Deployment). An Egress policy denies every egress
+  # it does not match, so the rules below have to cover the pod's whole
+  # dependency set, not only the provider APIs: with an enforcing CNI, an
+  # allowlist of DNS + 443 alone blocks MySQL (the durable store) and NATS (IPC
+  # with every sandbox), and the server cannot start.
   podSelector:
     matchLabels: {{ include "kraclaw.selectorLabels" . | nindent 6 }}
   policyTypes:
     - Egress
   egress:
-    # Allow DNS resolution
+    # DNS resolution.
     - ports:
         - port: 53
           protocol: UDP
         - port: 53
           protocol: TCP
-    # Allow egress to Anthropic API (api.anthropic.com) on HTTPS
+    # MySQL: the control plane's only durable store (DSN, migrations).
+    - ports:
+        - port: {{ .Values.mysql.port | default 3306 }}
+          protocol: TCP
+    # NATS JetStream: input/output streams between the server and every sandbox.
+    - ports:
+        - port: {{ .Values.nats.port | default 4222 }}
+          protocol: TCP
+    # HTTPS: provider APIs (api.anthropic.com, api.openai.com, chatgpt.com) and
+    # the Kubernetes API server.
     - ports:
         - port: 443
           protocol: TCP

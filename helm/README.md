@@ -66,8 +66,10 @@ These Secrets must exist before running `helm install`:
 | `server.grpcInsecure` | `false` | Set true only for local dev (disables TLS) |
 | `tls.secretName` | `kraclaw-grpc-tls` | Secret containing gRPC TLS certificates |
 | `mysql.secretName` | `kraclaw-mysql-url` | Secret containing MYSQL_DSN |
+| `mysql.port` | `3306` | MySQL port (wait-for-db probe and NetworkPolicy egress) |
 | `credproxy.secretName` | `kraclaw-api-keys` | Secret containing ANTHROPIC_API_KEY |
 | `nats.url` | `nats://nats.nats.svc.cluster.local:4222` | NATS JetStream server URL (NATS_URL) |
+| `nats.port` | `4222` | NATS port (NetworkPolicy egress) |
 | `sandbox.agentImage` | `""` | REQUIRED: default agent container image for SandboxTemplate |
 | `sandbox.natsUrl` | `nats://nats.nats.svc.cluster.local:4222` | NATS URL injected into agent pods (NATS_URL) |
 | `storage.class` | `longhorn` | StorageClass for PVCs |
