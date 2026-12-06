@@ -231,7 +231,7 @@ func (m model) updateChat(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 			return m, nil
 		case "enter":
-			if len(m.groups) > 0 {
+			if m.chatGroupCursor >= 0 && m.chatGroupCursor < len(m.groups) {
 				g := m.groups[m.chatGroupCursor]
 				m.chatGroup = &g
 				m.chatState = chatStateConnecting
