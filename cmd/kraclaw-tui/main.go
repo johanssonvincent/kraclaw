@@ -721,6 +721,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.groupsCursor >= len(m.groups) {
 			m.groupsCursor = 0
 		}
+		// The messages tab keeps its own cursor over the same slice; a refresh
+		// that loses a group must clamp it too, or enter indexes past the end.
+		if m.chatGroupCursor >= len(m.groups) {
+			m.chatGroupCursor = 0
+		}
 
 		return m, nil
 
