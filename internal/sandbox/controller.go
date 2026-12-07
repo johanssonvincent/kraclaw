@@ -404,9 +404,6 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		)
 	}
 
-	// Determine HOME path for session mount.
-	homePath := "/home/nonroot"
-
 	switch providerID {
 	case provider.ProviderOpenAI:
 		model := ""
@@ -415,7 +412,7 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		}
 
 		envVars = append(envVars, corev1.EnvVar{Name: "OPENAI_MODEL", Value: model})
-		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: "/home/nonroot"})
+		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: store.SandboxHomeDir})
 	case provider.ProviderAnthropic, "":
 		model := ""
 		if cfg.ContainerConfig != nil {
@@ -423,7 +420,7 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		}
 
 		envVars = append(envVars, corev1.EnvVar{Name: "ANTHROPIC_MODEL", Value: model})
-		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: "/home/nonroot"})
+		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: store.SandboxHomeDir})
 	default:
 		return nil, fmt.Errorf("sandbox: unsupported provider %q", providerID)
 	}
@@ -474,22 +471,22 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		Name:            "agent",
 		Image:           image,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		WorkingDir:      "/workspace",
+		WorkingDir:      store.SandboxWorkspaceMountPath,
 		Env:             envVars,
 		VolumeMounts: []corev1.VolumeMount{
 			{
 				Name:        "sessions",
-				MountPath:   homePath + "/.claude",
+				MountPath:   store.SandboxSessionMountPath,
 				SubPathExpr: "$(GROUP_FOLDER)/.claude",
 			},
 			{
 				Name:        "groups",
-				MountPath:   "/workspace",
+				MountPath:   store.SandboxWorkspaceMountPath,
 				SubPathExpr: "$(GROUP_FOLDER)",
 			},
 			{
 				Name:      "data",
-				MountPath: "/config",
+				MountPath: store.SandboxConfigMountPath,
 				ReadOnly:  true,
 			},
 		},

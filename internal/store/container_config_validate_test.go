@@ -50,6 +50,26 @@ func TestContainerConfig_RejectsUnsafeMountPaths(t *testing.T) {
 			json:    `{"additionalMounts":[{"hostPath":"/data/a","containerPath":"/app/x"},{"hostPath":"/data/b","containerPath":"/app/x"}]}`,
 			wantErr: "duplicate container path",
 		},
+		{
+			name:    "collides with the group workspace mount",
+			json:    `{"additionalMounts":[{"hostPath":"/data/assets","containerPath":"/workspace"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
+		{
+			name:    "collides with the global config mount",
+			json:    `{"additionalMounts":[{"hostPath":"/data/assets","containerPath":"/config"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
+		{
+			name:    "collides with the session mount",
+			json:    `{"additionalMounts":[{"hostPath":"/data/assets","containerPath":"/home/nonroot/.claude"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
+		{
+			name:    "host path defaulting to a reserved container path",
+			json:    `{"additionalMounts":[{"hostPath":"/workspace"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
 	}
 
 	for _, tt := range tests {
