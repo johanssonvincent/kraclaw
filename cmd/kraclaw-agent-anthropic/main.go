@@ -12,6 +12,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
 
+	"github.com/johanssonvincent/kraclaw/internal/contextfiles"
 	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 	"github.com/johanssonvincent/kraclaw/internal/mcp"
 	"github.com/johanssonvincent/kraclaw/internal/store"
@@ -262,6 +263,23 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 	if mcpToolsPrompt != "" {
 		systemPrompt += "\n\nWhen you need to use a tool, respond ONLY with a tool call line and nothing else. Use this exact format:\nTOOL_CALL:<tool_name>:<json_args>\n\nExample: TOOL_CALL:get_weather:{\"city\": \"London\"}\n\nDo not include any other text before or after the tool call.\n\n" + mcpToolsPrompt
 	}
+
+	// Load context files from the workspace and append them to the prompt.
+	workspacePath := os.Getenv("KRACLAW_WORKSPACE_PATH")
+	if workspacePath == "" {
+		workspacePath = "/workspace"
+	}
+
+	contextFiles, err := contextfiles.Load(workspacePath)
+	if err != nil {
+		log.Warn("failed to load context files", "error", err)
+	}
+
+	if contextFiles != "" {
+		log.Info("context files loaded", "length", len(contextFiles))
+	}
+
+	systemPrompt = contextfiles.WithProjectContext(systemPrompt, contextFiles)
 
 	inputCh, ipcErrCh, err := ipc.ReadInput(ctx)
 	if err != nil {
