@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/johanssonvincent/kraclaw/internal/auth"
 	"github.com/johanssonvincent/kraclaw/internal/channel"
 	"github.com/johanssonvincent/kraclaw/internal/credproxy"
 	"github.com/johanssonvincent/kraclaw/internal/ipc"
@@ -104,10 +105,18 @@ func registerAPIServices(grpcServer *grpc.Server, cfg Config, events *eventHub) 
 		log:     cfg.Log.With("component", "grpc-sandboxes"),
 	}
 
+	// Enforce the per-chat sender allowlist when a store is configured.
+	// Without this check any gRPC client could impersonate any sender.
+	var authz *auth.Authorizer
+	if cfg.Store != nil {
+		authz = auth.New(cfg.Store)
+	}
+
 	channels := &channelService{
 		tui:      cfg.TUIChannel,
 		channels: cfg.Channels,
 		store:    cfg.Store,
+		authz:    authz,
 		log:      cfg.Log.With("component", "grpc-channels"),
 	}
 
@@ -524,12 +533,25 @@ func (s *taskService) UpdateTask(ctx context.Context, req *kraclawv1.UpdateTaskR
 		existing.Prompt = req.Prompt
 	}
 
+	// Track whether the schedule actually moved: next_run was produced by the
+	// old schedule and UpdateTask writes the whole row, so without a recompute
+	// the task keeps firing on the cadence the caller just replaced (a task
+	// moved from "every hour" to "every 5m" waited up to an hour, and one moved
+	// to a slower cadence still fired once at the discarded time).
+	scheduleChanged := false
+
 	if req.ScheduleType != "" {
-		existing.ScheduleType = store.ScheduleType(req.ScheduleType)
+		if next := store.ScheduleType(req.ScheduleType); next != existing.ScheduleType {
+			existing.ScheduleType = next
+			scheduleChanged = true
+		}
 	}
 
 	if req.ScheduleValue != "" {
-		existing.ScheduleValue = req.ScheduleValue
+		if req.ScheduleValue != existing.ScheduleValue {
+			existing.ScheduleValue = req.ScheduleValue
+			scheduleChanged = true
+		}
 	}
 
 	if req.ContextMode != "" {
@@ -538,6 +560,15 @@ func (s *taskService) UpdateTask(ctx context.Context, req *kraclawv1.UpdateTaskR
 
 	if err := existing.Validate(); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "invalid task: %v", err)
+	}
+
+	if scheduleChanged {
+		nextRun, err := existing.InitialNextRun(time.Now().UTC())
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "compute next run: %v", err)
+		}
+
+		existing.NextRun = nextRun
 	}
 
 	if err := s.store.UpdateTask(ctx, existing); err != nil {

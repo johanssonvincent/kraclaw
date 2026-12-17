@@ -28,6 +28,7 @@ import (
 // --- Mock Store ---
 
 type mockStore struct {
+	mu       sync.Mutex // guards the maps and counters below; saveState is called concurrently
 	state    map[string]string
 	groups   []store.Group
 	sessions map[string]*store.Session
@@ -66,10 +67,16 @@ func newMockStore() *mockStore {
 }
 
 func (m *mockStore) GetState(_ context.Context, key string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	return m.state[key], nil
 }
 
 func (m *mockStore) SetState(_ context.Context, key, value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if m.setStateErr != nil {
 		return m.setStateErr
 	}
@@ -1253,6 +1260,53 @@ func TestHasTriggerMessage(t *testing.T) {
 				t.Errorf("hasTriggerMessage() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// A scheduled task's prompt is stored by the server, not typed by a user, so it
+// cannot carry a trigger pattern. It must still start an agent in a
+// trigger-gated group; otherwise every scheduled task is silently enqueued and
+// never delivered.
+func TestHasTriggerMessage_SchedulerPromptTriggers(t *testing.T) {
+	s := newMockStore()
+	// Deny every user sender: a server-generated prompt must not depend on the
+	// allowlist, which exists to gate who may address the bot.
+	s.allowlist["group1@g.us"] = []store.SenderAllowlistEntry{
+		{ChatJID: "group1@g.us", AllowPattern: "*", Mode: store.ModeDrop},
+	}
+	ch := &mockChannel{name: "test", connected: true, ownsJIDs: map[string]bool{"group1@g.us": true}}
+	o := newTestOrchestratorWithRouter(s, newMockQueue(), &mockIPCBroker{}, []channel.Channel{ch})
+
+	group := store.Group{
+		JID:             "group1@g.us",
+		Folder:          "test-group",
+		TriggerPattern:  "!bot",
+		RequiresTrigger: true,
+	}
+
+	got, err := o.hasTriggerMessage(context.Background(), "group1@g.us", group, []store.Message{
+		{Sender: schedulerSender, SenderName: "Scheduled Task", Content: "summarise yesterday", IsFromMe: true},
+	})
+	if err != nil {
+		t.Fatalf("hasTriggerMessage() error = %v", err)
+	}
+
+	if !got {
+		t.Error("hasTriggerMessage() = false, want true (a scheduled-task prompt must start an agent in a trigger-gated group)")
+	}
+
+	// The sender string is caller-controlled (gRPC SendMessage takes it from the
+	// request), so a message that only claims to be the scheduler must not
+	// bypass the trigger gate.
+	got, err = o.hasTriggerMessage(context.Background(), "group1@g.us", group, []store.Message{
+		{Sender: schedulerSender, Content: "summarise yesterday"},
+	})
+	if err != nil {
+		t.Fatalf("hasTriggerMessage() error = %v", err)
+	}
+
+	if got {
+		t.Error("hasTriggerMessage() = true, want false (a forged scheduler sender must not match)")
 	}
 }
 
@@ -3073,6 +3127,9 @@ func TestExecuteScheduledTask_StoresPromptThenEnqueues(t *testing.T) {
 	if got.Sender != "scheduler" {
 		t.Errorf("stored message Sender = %q, want %q", got.Sender, "scheduler")
 	}
+	if !got.IsFromMe {
+		t.Error("stored message IsFromMe = false, want true (a scheduled prompt is server-generated, so the trigger gate must accept it)")
+	}
 	if got.SenderName != "Scheduled Task" {
 		t.Errorf("stored message SenderName = %q, want %q", got.SenderName, "Scheduled Task")
 	}
@@ -3917,5 +3974,92 @@ func TestReleaseOrphanedStreams(t *testing.T) {
 					tt.hasActive, tt.hasActiveErr, got, tt.wantDeleteStreams)
 			}
 		})
+	}
+}
+
+// TestSaveState_ConcurrentCallsRace reproduces the data race on the saveState
+// dedup fields: cursors are mutated under o.mu from many goroutines while
+// saveState reads and rewrites prevLastTimestampStr/prevAgentTsJSON/
+// prevConfirmedTsJSON with no lock at all. Run with -race; without the fix the
+// detector reports a write/read race on those three fields.
+func TestSaveState_ConcurrentCallsRace(t *testing.T) {
+	s := newMockStore()
+	o := newTestOrchestrator(s, newMockQueue(), &mockIPCBroker{})
+
+	const (
+		workers    = 8
+		iterations = 25
+	)
+
+	var wg sync.WaitGroup
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+
+		go func(w int) {
+			defer wg.Done()
+
+			for i := 0; i < iterations; i++ {
+				jid := fmt.Sprintf("group%d@g.us", w)
+				cursor := time.Unix(int64(w*1000+i), 0).UTC()
+
+				o.mu.Lock()
+				o.lastTimestamp = cursor
+				o.lastAgentTimestamp[jid] = cursor
+				o.lastConfirmedTimestamp[jid] = cursor
+				o.mu.Unlock()
+
+				if err := o.saveState(context.Background()); err != nil {
+					t.Errorf("saveState() error = %v", err)
+
+					return
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+
+	// One final save after all mutations: what is persisted must match what is
+	// in memory, so a lost update from an interleaved save is caught too.
+	if err := o.saveState(context.Background()); err != nil {
+		t.Fatalf("final saveState() error = %v", err)
+	}
+
+	o.mu.Lock()
+	lastTimestamp := o.lastTimestamp
+	agentTs := make(map[string]string, len(o.lastAgentTimestamp))
+	for k, v := range o.lastAgentTimestamp {
+		agentTs[k] = v.Format(time.RFC3339Nano)
+	}
+	o.mu.Unlock()
+
+	persisted, err := s.GetState(context.Background(), "last_timestamp")
+	if err != nil {
+		t.Fatalf("GetState(last_timestamp) error = %v", err)
+	}
+
+	if persisted != lastTimestamp.Format(time.RFC3339Nano) {
+		t.Errorf("persisted last_timestamp = %q, want %q", persisted, lastTimestamp.Format(time.RFC3339Nano))
+	}
+
+	persistedAgent, err := s.GetState(context.Background(), "last_agent_timestamp")
+	if err != nil {
+		t.Fatalf("GetState(last_agent_timestamp) error = %v", err)
+	}
+
+	persistedAgentMap := map[string]string{}
+	if err := json.Unmarshal([]byte(persistedAgent), &persistedAgentMap); err != nil {
+		t.Fatalf("unmarshal persisted last_agent_timestamp: %v", err)
+	}
+
+	if len(persistedAgentMap) != len(agentTs) {
+		t.Fatalf("persisted last_agent_timestamp has %d entries, want %d", len(persistedAgentMap), len(agentTs))
+	}
+
+	for k, want := range agentTs {
+		if persistedAgentMap[k] != want {
+			t.Errorf("persisted last_agent_timestamp[%q] = %q, want %q", k, persistedAgentMap[k], want)
+		}
 	}
 }

@@ -41,7 +41,7 @@ spec:
           command:
             - sh
             - -c
-            - "while ! nc -z {{ .Values.mysql.host }} 3306; do sleep 2; done"
+            - "while ! nc -z {{ .Values.mysql.host }} {{ .Values.mysql.port | default 3306 }}; do sleep 2; done"
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

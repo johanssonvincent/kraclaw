@@ -89,8 +89,14 @@ func (t *Telegram) handleUpdate(ctx context.Context, b *tgbot.Bot, update *tgmod
 
 	msg := update.Message
 
-	// Skip messages from the bot itself.
-	if msg.From != nil && msg.From.IsBot && msg.From.ID == t.botID {
+	// Skip messages from the bot itself. botID is written by Connect after
+	// GetMe returns while the update loop is already running, so it must be
+	// read under the same lock or this is a data race.
+	t.mu.RLock()
+	botID := t.botID
+	t.mu.RUnlock()
+
+	if msg.From != nil && msg.From.IsBot && msg.From.ID == botID {
 		return
 	}
 

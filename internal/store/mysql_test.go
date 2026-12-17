@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -352,6 +354,14 @@ func TestListGroups(t *testing.T) {
 func TestUpsertGroup(t *testing.T) {
 	store, mock := newTestStore(t)
 
+	// The folder pre-check finds no conflicting owner (the only row it can find
+	// is this very JID), so the upsert proceeds.
+	ownerRows := sqlmock.NewRows([]string{"jid", "name", "folder", "trigger_pattern", "is_main", "requires_trigger", "container_config", "added_at"}).
+		AddRow("g1@g.us", "Test", "test", "!bot", false, true, nil, time.Now().UTC())
+	mock.ExpectQuery("SELECT .+ FROM `groups` WHERE folder = \\?").
+		WithArgs("test").
+		WillReturnRows(ownerRows)
+
 	mock.ExpectExec("INSERT INTO `groups`.*ON DUPLICATE KEY UPDATE").
 		WithArgs("g1@g.us", "Test", "test", "!bot", false, true, sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -369,6 +379,119 @@ func TestUpsertGroup(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// nonZeroTime matches any non-zero time.Time argument. It pins the class of bug
+// where a zero Go timestamp reaches MySQL and is rejected as out-of-range
+// instead of letting the column default apply.
+type nonZeroTime struct{}
+
+func (nonZeroTime) Match(v driver.Value) bool {
+	t, ok := v.(time.Time)
+
+	return ok && !t.IsZero()
+}
+
+// TestUpsertGroup_DefaultsZeroAddedAt guards the group-registration path:
+// RegisterGroup builds a Group without added_at, so the store used to bind a
+// zero time.Time. go-sql-driver sends that as year 1, which is outside MySQL's
+// TIMESTAMP range and rejected in the server's default strict mode
+// (ERROR 1292) instead of applying DEFAULT CURRENT_TIMESTAMP — the RPC failed
+// for every new group.
+func TestUpsertGroup_DefaultsZeroAddedAt(t *testing.T) {
+	store, mock := newTestStore(t)
+
+	ownerRows := sqlmock.NewRows([]string{"jid", "name", "folder", "trigger_pattern", "is_main", "requires_trigger", "container_config", "added_at"})
+	mock.ExpectQuery("SELECT .+ FROM `groups` WHERE folder = \\\\?").
+		WithArgs("test").
+		WillReturnRows(ownerRows)
+
+	mock.ExpectExec("INSERT INTO `groups`.*ON DUPLICATE KEY UPDATE").
+		WithArgs("g1@g.us", "Test", "test", "!bot", false, true, sqlmock.AnyArg(), nonZeroTime{}).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	// No AddedAt: exactly what server.groupService.RegisterGroup constructs.
+	err := store.UpsertGroup(context.Background(), &Group{
+		JID:             "g1@g.us",
+		Name:            "Test",
+		Folder:          "test",
+		TriggerPattern:  "!bot",
+		RequiresTrigger: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertGroup() error = %v", err)
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// TestUpsertGroupRejectsFolderOwnedByAnotherGroup is the regression test for the
+// cross-group takeover: `groups` is UNIQUE on both `jid` and `folder`, and
+// INSERT ... ON DUPLICATE KEY UPDATE fires on either key. Registering a new JID
+// with a folder that already belongs to another group used to rewrite that
+// group's row (name, trigger pattern, is_main, container_config) while silently
+// never inserting the requested JID.
+func TestUpsertGroupRejectsFolderOwnedByAnotherGroup(t *testing.T) {
+	store, mock := newTestStore(t)
+
+	ownerRows := sqlmock.NewRows([]string{"jid", "name", "folder", "trigger_pattern", "is_main", "requires_trigger", "container_config", "added_at"}).
+		AddRow("owner@g.us", "Owner", "shared", "!bot", false, true, nil, time.Now().UTC())
+	mock.ExpectQuery("SELECT .+ FROM `groups` WHERE folder = \\?").
+		WithArgs("shared").
+		WillReturnRows(ownerRows)
+	// No ExpectExec: the conflicting write must never be attempted.
+
+	err := store.UpsertGroup(context.Background(), &Group{
+		JID:             "newcomer@g.us",
+		Name:            "Newcomer",
+		Folder:          "shared",
+		TriggerPattern:  "!bot",
+		IsMain:          true,
+		RequiresTrigger: false,
+		AddedAt:         time.Now().UTC(),
+	})
+	if err == nil {
+		t.Fatal("expected an error when the folder already belongs to another group")
+	}
+	if !strings.Contains(err.Error(), "already registered to group") {
+		t.Fatalf("error = %v, want a folder-conflict error", err)
+	}
+	if !strings.Contains(err.Error(), "owner@g.us") {
+		t.Fatalf("error = %v, want it to name the owning group", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// TestUpsertGroupGuardsCrossRowUpdate asserts the UPDATE arms stay keyed on the
+// JID: between the pre-check and the write another writer can still take the
+// folder, and an unguarded arm would then rewrite the other group's row.
+func TestUpsertGroupGuardsCrossRowUpdate(t *testing.T) {
+	src, err := os.ReadFile("mysql.go")
+	if err != nil {
+		t.Fatalf("read mysql.go: %v", err)
+	}
+
+	body := string(src)
+	start := strings.Index(body, "func (s *MySQLStore) UpsertGroup(")
+	if start == -1 {
+		t.Fatal("UpsertGroup not found")
+	}
+	end := strings.Index(body[start:], "\n}\n")
+	if end == -1 {
+		t.Fatal("could not isolate UpsertGroup body")
+	}
+
+	upsert := body[start : start+end]
+	for _, column := range []string{"name", "folder", "trigger_pattern", "is_main", "requires_trigger", "container_config"} {
+		arm := regexp.MustCompile(`(?m)^\s*` + column + `\s*= IF\(jid = VALUES\(jid\)`)
+		if !arm.MatchString(upsert) {
+			t.Errorf("UpsertGroup UPDATE arm %q is not guarded by jid: a folder collision would rewrite another group's row", column)
+		}
 	}
 }
 
@@ -571,6 +694,57 @@ func TestGetNewMessages(t *testing.T) {
 	}
 }
 
+// TestGetNewMessages_SelectsOldestWindowFirst pins the ordering contract of the
+// unread window. pollMessages advances last_timestamp to the newest message it
+// gets back, so the LIMIT window must be taken from the OLDEST unread rows:
+// with a newest-first window, a burst larger than Queue.MessageLimit silently
+// loses the oldest (limit-total) messages forever.
+func TestGetNewMessages_SelectsOldestWindowFirst(t *testing.T) {
+	store, mock := newTestStore(t)
+	since := time.Now().UTC().Add(-time.Hour)
+
+	rows := sqlmock.NewRows([]string{"id", "chat_jid", "sender", "sender_name", "content", "timestamp", "is_from_me", "is_bot_message"}).
+		AddRow("m1", "c1@g.us", "s1", "Alice", "first", since.Add(time.Second), false, false)
+	mock.ExpectQuery(`(?s)WHERE timestamp > \? AND chat_jid IN .*ORDER BY timestamp ASC\s+LIMIT \?`).
+		WithArgs(since, "c1@g.us", 100).
+		WillReturnRows(rows)
+
+	msgs, err := store.GetNewMessages(context.Background(), []string{"c1@g.us"}, since, 100)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgs))
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// TestGetMessagesSince_SelectsOldestWindowFirst is the same contract for the
+// per-chat query used to hand a batch to an agent.
+func TestGetMessagesSince_SelectsOldestWindowFirst(t *testing.T) {
+	store, mock := newTestStore(t)
+	since := time.Now().UTC().Add(-time.Hour)
+
+	rows := sqlmock.NewRows([]string{"id", "chat_jid", "sender", "sender_name", "content", "timestamp", "is_from_me", "is_bot_message"}).
+		AddRow("m1", "c1@g.us", "s1", "Alice", "first", since.Add(time.Second), false, false)
+	mock.ExpectQuery(`(?s)WHERE chat_jid = \? AND timestamp > \?.*ORDER BY timestamp ASC\s+LIMIT \?`).
+		WithArgs("c1@g.us", since, 50).
+		WillReturnRows(rows)
+
+	msgs, err := store.GetMessagesSince(context.Background(), "c1@g.us", since, 50)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(msgs))
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
 func TestGetNewMessagesEmpty(t *testing.T) {
 	store, _ := newTestStore(t)
 
@@ -717,6 +891,95 @@ func TestCreateTask(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// TestCreateTask_AppliesSchemaDefaults pins the values CreateTask must fill in
+// when the caller leaves them unset: context_mode, status and created_at are
+// bound explicitly by the INSERT, so a zero value is sent as ” / year 1 and
+// rejected by MySQL's strict mode (ENUM 1265, datetime 1292) rather than
+// falling back to the column default. Creating a task without a context_mode
+// (the proto field is optional) failed with an opaque Internal error.
+func TestCreateTask_AppliesSchemaDefaults(t *testing.T) {
+	store, mock := newTestStore(t)
+
+	mock.ExpectExec("INSERT INTO scheduled_tasks").
+		WithArgs("task1", "folder1", "c1@g.us", "do something", ScheduleInterval, "1h",
+			ContextIsolated, sqlmock.AnyArg(), TaskActive, nonZeroTime{}).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	task := &ScheduledTask{
+		ID: "task1", GroupFolder: "folder1", ChatJID: "c1@g.us", Prompt: "do something",
+		ScheduleType: ScheduleInterval, ScheduleValue: "1h",
+	}
+
+	if err := store.CreateTask(context.Background(), task); err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+
+	if task.ContextMode != ContextIsolated {
+		t.Errorf("ContextMode = %q, want %q (the schema default)", task.ContextMode, ContextIsolated)
+	}
+
+	if task.Status != TaskActive {
+		t.Errorf("Status = %q, want %q (the schema default)", task.Status, TaskActive)
+	}
+
+	if task.CreatedAt.IsZero() {
+		t.Error("CreatedAt is zero: the insert would bind year 1, which MySQL rejects")
+	}
+
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// TestCreateTask_SetsInitialNextRun guards the bug where a task created without
+// next_run was stored with NULL and therefore never returned by GetDueTasks:
+// the scheduler would create, list, and never run it.
+func TestCreateTask_SetsInitialNextRun(t *testing.T) {
+	store, mock := newTestStore(t)
+	now := time.Now().UTC()
+
+	// Any non-nil time is acceptable; assert on the value the store persisted.
+	mock.ExpectExec("INSERT INTO scheduled_tasks").
+		WithArgs("task1", "folder1", "c1@g.us", "do something", ScheduleInterval, "1h", ContextIsolated, sqlmock.AnyArg(), TaskActive, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	task := &ScheduledTask{
+		ID: "task1", GroupFolder: "folder1", ChatJID: "c1@g.us", Prompt: "do something",
+		ScheduleType: ScheduleInterval, ScheduleValue: "1h", ContextMode: ContextIsolated,
+		Status: TaskActive, CreatedAt: now,
+	}
+
+	if err := store.CreateTask(context.Background(), task); err != nil {
+		t.Fatalf("CreateTask() error = %v", err)
+	}
+
+	if task.NextRun == nil {
+		t.Fatal("CreateTask() left NextRun nil: the task can never become due")
+	}
+	if !task.NextRun.After(now) {
+		t.Errorf("NextRun = %v, want a time after %v", task.NextRun, now)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unmet expectations: %v", err)
+	}
+}
+
+// TestCreateTask_RejectsInvalidSchedule keeps a malformed schedule from being
+// persisted with no next_run at all.
+func TestCreateTask_RejectsInvalidSchedule(t *testing.T) {
+	store, _ := newTestStore(t)
+
+	task := &ScheduledTask{
+		ID: "task1", GroupFolder: "folder1", ChatJID: "c1@g.us", Prompt: "do something",
+		ScheduleType: ScheduleInterval, ScheduleValue: "not-a-duration", ContextMode: ContextIsolated,
+		Status: TaskActive, CreatedAt: time.Now().UTC(),
+	}
+
+	if err := store.CreateTask(context.Background(), task); err == nil {
+		t.Fatal("CreateTask() error = nil, want an error for an unparseable schedule")
 	}
 }
 

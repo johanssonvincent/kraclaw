@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 	"github.com/johanssonvincent/kraclaw/internal/provider"
 	"github.com/johanssonvincent/kraclaw/internal/store"
 	corev1 "k8s.io/api/core/v1"
@@ -31,7 +32,7 @@ func newTestController() *Controller {
 	ctrlClient := ctrlfake.NewClientBuilder().WithScheme(scheme).Build()
 	agentImages := map[string]string{provider.ProviderAnthropic: "ghcr.io/test/kraclaw-agent-anthropic:latest"}
 
-	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "", true)
+	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "", true, "")
 	if err != nil {
 		panic("newTestController: " + err.Error())
 	}
@@ -123,7 +124,7 @@ func newTestControllerWithCreateInterceptor(funcs interceptor.Funcs) *Controller
 		Build()
 	agentImages := map[string]string{provider.ProviderAnthropic: "ghcr.io/test/kraclaw-agent-anthropic:latest"}
 
-	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "", true)
+	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "", true, "")
 	if err != nil {
 		panic("newTestControllerWithCreateInterceptor: " + err.Error())
 	}
@@ -321,10 +322,30 @@ func TestStopSandbox(t *testing.T) {
 }
 
 func TestSandboxToStatus_States(t *testing.T) {
+	finishTime := metav1.NewTime(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+
+	// The agent-sandbox operator reports terminal pods through the Finished
+	// condition (reason PodSucceeded/PodFailed) and leaves Ready at
+	// False/DependenciesNotReady. Fixtures must match what it actually emits.
+	finishedCondition := func(reason string, status metav1.ConditionStatus) metav1.Condition {
+		return metav1.Condition{
+			Type:               string(agentsandboxv1alpha1.SandboxConditionFinished),
+			Status:             status,
+			Reason:             reason,
+			LastTransitionTime: finishTime,
+		}
+	}
+	notReadyCondition := metav1.Condition{
+		Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
+		Status: metav1.ConditionFalse,
+		Reason: "DependenciesNotReady",
+	}
+
 	tests := []struct {
-		name     string
-		sandbox  agentsandboxv1alpha1.Sandbox
-		expected SandboxState
+		name        string
+		sandbox     agentsandboxv1alpha1.Sandbox
+		expected    SandboxState
+		wantEndTime bool
 	}{
 		{
 			name: "pending",
@@ -350,36 +371,62 @@ func TestSandboxToStatus_States(t *testing.T) {
 			expected: StateRunning,
 		},
 		{
-			name: "succeeded",
+			name: "finished succeeded",
 			sandbox: agentsandboxv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
 				Status: agentsandboxv1alpha1.SandboxStatus{
 					Conditions: []metav1.Condition{
-						{
-							Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
-							Status: metav1.ConditionFalse,
-							Reason: "Succeeded",
-						},
+						notReadyCondition,
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodSucceeded, metav1.ConditionTrue),
 					},
 				},
 			},
-			expected: StateCompleted,
+			expected:    StateCompleted,
+			wantEndTime: true,
 		},
 		{
-			name: "failed",
+			name: "finished failed",
 			sandbox: agentsandboxv1alpha1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
 				Status: agentsandboxv1alpha1.SandboxStatus{
 					Conditions: []metav1.Condition{
+						notReadyCondition,
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodFailed, metav1.ConditionTrue),
+					},
+				},
+			},
+			expected:    StateFailed,
+			wantEndTime: true,
+		},
+		{
+			name: "finished condition wins over ready ordering",
+			sandbox: agentsandboxv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
+				Status: agentsandboxv1alpha1.SandboxStatus{
+					Conditions: []metav1.Condition{
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodSucceeded, metav1.ConditionTrue),
 						{
 							Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
-							Status: metav1.ConditionFalse,
-							Reason: "Failed",
+							Status: metav1.ConditionTrue,
 						},
 					},
 				},
 			},
-			expected: StateFailed,
+			expected:    StateCompleted,
+			wantEndTime: true,
+		},
+		{
+			name: "finished condition not true is not terminal",
+			sandbox: agentsandboxv1alpha1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelGroup: "g"}},
+				Status: agentsandboxv1alpha1.SandboxStatus{
+					Conditions: []metav1.Condition{
+						notReadyCondition,
+						finishedCondition(agentsandboxv1alpha1.SandboxReasonPodSucceeded, metav1.ConditionFalse),
+					},
+				},
+			},
+			expected: StatePending,
 		},
 	}
 
@@ -389,7 +436,56 @@ func TestSandboxToStatus_States(t *testing.T) {
 			if s.State != tt.expected {
 				t.Fatalf("expected state %q, got %q", tt.expected, s.State)
 			}
+
+			if tt.wantEndTime && s.EndTime == nil {
+				t.Fatal("expected EndTime to be set for a terminal sandbox")
+			}
 		})
+	}
+}
+
+func TestHasActiveSandbox_FinishedSandboxIsNotActive(t *testing.T) {
+	ctrl := newTestController()
+	ctx := context.Background()
+
+	// Shape emitted by the agent-sandbox operator once the agent pod exits.
+	finished := &agentsandboxv1alpha1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kraclaw-agent-done-xyz789",
+			Namespace: "test-ns",
+			Labels: map[string]string{
+				labelManagedBy: managedByValue,
+				labelRole:      roleAgent,
+				labelGroup:     "finished-group",
+			},
+		},
+		Status: agentsandboxv1alpha1.SandboxStatus{
+			Conditions: []metav1.Condition{
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
+					Status: metav1.ConditionFalse,
+					Reason: "DependenciesNotReady",
+				},
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+					Status: metav1.ConditionTrue,
+					Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
+				},
+			},
+		},
+	}
+
+	if err := ctrl.ctrlClient.Create(ctx, finished); err != nil {
+		t.Fatal(err)
+	}
+
+	active, err := ctrl.HasActiveSandbox(ctx, "finished-group")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if active {
+		t.Fatal("finished sandbox counted as active: the group is never marked inactive and the sandbox is never cleaned up")
 	}
 }
 
@@ -413,7 +509,12 @@ func TestCleanupOrphans(t *testing.T) {
 				{
 					Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 					Status: metav1.ConditionFalse,
-					Reason: "Succeeded",
+					Reason: "DependenciesNotReady",
+				},
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+					Status: metav1.ConditionTrue,
+					Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
 				},
 			},
 		},
@@ -501,7 +602,12 @@ func TestCleanupOrphans_IsNotFoundSkipped(t *testing.T) {
 				{
 					Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 					Status: metav1.ConditionFalse,
-					Reason: "Succeeded",
+					Reason: "DependenciesNotReady",
+				},
+				{
+					Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+					Status: metav1.ConditionTrue,
+					Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
 				},
 			},
 		},
@@ -518,7 +624,7 @@ func TestCleanupOrphans_IsNotFoundSkipped(t *testing.T) {
 		failName:  "kraclaw-agent-gone-aaa111",
 	}
 
-	ctrl, err := New(fake.NewClientset(), wrappedClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true)
+	ctrl, err := New(fake.NewClientset(), wrappedClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,7 +656,12 @@ func TestCleanupOrphans_CleansTerminal(t *testing.T) {
 					{
 						Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 						Status: metav1.ConditionFalse,
-						Reason: "Succeeded",
+						Reason: "DependenciesNotReady",
+					},
+					{
+						Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+						Status: metav1.ConditionTrue,
+						Reason: agentsandboxv1alpha1.SandboxReasonPodSucceeded,
 					},
 				},
 			},
@@ -570,7 +681,12 @@ func TestCleanupOrphans_CleansTerminal(t *testing.T) {
 					{
 						Type:   string(agentsandboxv1alpha1.SandboxConditionReady),
 						Status: metav1.ConditionFalse,
-						Reason: "Failed",
+						Reason: "DependenciesNotReady",
+					},
+					{
+						Type:   string(agentsandboxv1alpha1.SandboxConditionFinished),
+						Status: metav1.ConditionTrue,
+						Reason: agentsandboxv1alpha1.SandboxReasonPodFailed,
 					},
 				},
 			},
@@ -955,7 +1071,7 @@ func newTestControllerWithFastStart(t *testing.T, fastStart bool) *Controller {
 	_ = agentsandboxv1alpha1.AddToScheme(scheme)
 	ctrlClient := ctrlfake.NewClientBuilder().WithScheme(scheme).Build()
 	agentImages := map[string]string{provider.ProviderAnthropic: "ghcr.io/test/kraclaw-agent-anthropic:latest"}
-	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "", fastStart)
+	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "", fastStart, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -1012,7 +1128,7 @@ func TestCreateSandbox_NATSAuthSecretEnv(t *testing.T) {
 		ctrlClient := ctrlfake.NewClientBuilder().WithScheme(scheme).Build()
 		agentImages := map[string]string{provider.ProviderAnthropic: "ghcr.io/test/kraclaw-agent-anthropic:latest"}
 
-		ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "nats-auth-test", true)
+		ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", agentImages, "nats://localhost:4222", "http://localhost:3001", "nats-auth-test", true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1173,5 +1289,58 @@ func TestBuildSandbox_DefensiveStreamEnvGating(t *testing.T) {
 				t.Errorf("KRACLAW_AGENT_DEFENSIVE_STREAM env present = %v, want %v", found, tt.wantEnv)
 			}
 		})
+	}
+}
+
+// TestBuildSandbox_GroupTokenEnv asserts the sandbox receives the capability
+// token for its own group only. The proxy rejects X-Kraclaw-Group without it, so
+// a missing token would break every agent call, and a token for another group
+// would let one sandbox spend another tenant's credential.
+func TestBuildSandbox_GroupTokenEnv(t *testing.T) {
+	t.Parallel()
+
+	const secret = "0123456789abcdef0123456789abcdef"
+
+	ctrl := newTestControllerWithFastStart(t, true)
+	ctrl.groupTokenSecret = secret
+
+	sb, err := ctrl.buildSandbox("test-name", validSandboxConfig())
+	if err != nil {
+		t.Fatalf("buildSandbox: %v", err)
+	}
+
+	var got string
+
+	for _, e := range sb.Spec.PodTemplate.Spec.Containers[0].Env {
+		if e.Name == "KRACLAW_GROUP_TOKEN" {
+			got = e.Value
+		}
+	}
+
+	if want := grouptoken.Token(secret, "123@g.us"); got != want {
+		t.Fatalf("KRACLAW_GROUP_TOKEN = %q, want the token for 123@g.us (%q)", got, want)
+	}
+
+	if other := grouptoken.Token(secret, "456@g.us"); got == other {
+		t.Fatal("sandbox received another group's token")
+	}
+}
+
+// TestBuildSandbox_NoGroupTokenWithoutSecret keeps legacy deployments working:
+// without a shared secret the proxy does not ask for a token, so none is injected.
+func TestBuildSandbox_NoGroupTokenWithoutSecret(t *testing.T) {
+	t.Parallel()
+
+	ctrl := newTestControllerWithFastStart(t, true)
+
+	sb, err := ctrl.buildSandbox("test-name", validSandboxConfig())
+	if err != nil {
+		t.Fatalf("buildSandbox: %v", err)
+	}
+
+	for _, e := range sb.Spec.PodTemplate.Spec.Containers[0].Env {
+		if e.Name == "KRACLAW_GROUP_TOKEN" {
+			t.Fatalf("KRACLAW_GROUP_TOKEN must be omitted when no secret is configured, got %q", e.Value)
+		}
 	}
 }

@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/johanssonvincent/kraclaw/internal/config"
+	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 	"github.com/johanssonvincent/kraclaw/internal/metrics"
 	"github.com/johanssonvincent/kraclaw/internal/provider"
 )
@@ -172,6 +174,12 @@ type Proxy struct {
 	addr                 string
 	log                  *slog.Logger
 	resolver             CredentialResolver // nil = legacy single-provider mode
+
+	// groupTokenSecret, when non-empty, makes X-Kraclaw-Group a claim that must
+	// be proved with the matching capability token. Empty keeps the legacy
+	// behaviour (any reachable caller may name any group) for single-tenant
+	// deployments that have not configured the secret yet.
+	groupTokenSecret string
 }
 
 // New creates a new credential proxy from the given config.
@@ -190,11 +198,12 @@ func New(cfg config.ProxyConfig) (*Proxy, error) {
 	}
 
 	return &Proxy{
-		upstream:    upstream,
-		allowedHost: upstream.Host,
-		apiKey:      cfg.AnthropicAPIKey,
-		addr:        cfg.Addr,
-		log:         slog.Default().With("component", "credproxy"),
+		upstream:         upstream,
+		allowedHost:      upstream.Host,
+		apiKey:           cfg.AnthropicAPIKey,
+		addr:             cfg.Addr,
+		log:              slog.Default().With("component", "credproxy"),
+		groupTokenSecret: cfg.GroupTokenSecret,
 	}, nil
 }
 
@@ -233,6 +242,7 @@ func NewMultiProviderProxy(cfg config.ProxyConfig, resolver CredentialResolver) 
 		addr:                 cfg.Addr,
 		log:                  slog.Default().With("component", "credproxy"),
 		resolver:             resolver,
+		groupTokenSecret:     cfg.GroupTokenSecret,
 	}, nil
 }
 
@@ -242,7 +252,13 @@ func (p *Proxy) handler() http.Handler {
 	mux.HandleFunc("/healthz", p.handleHealthz)
 	mux.HandleFunc("/readyz", p.handleReadyz)
 	rp := p.newReverseProxy()
-	mux.Handle("/", p.metricsMiddleware(p.hostGuard(p.credentialMiddleware(rp))))
+	mux.Handle("/", p.metricsMiddleware(
+		p.hostGuard(
+			p.groupTokenGuard(
+				p.credentialMiddleware(rp),
+			),
+		),
+	))
 
 	return mux
 }
@@ -258,7 +274,16 @@ func (p *Proxy) Start(ctx context.Context) error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	p.log.Info("credential proxy starting", "addr", p.addr, "upstream", p.upstream.String(), "auth_mode", p.authMode())
+	p.log.Info("credential proxy starting",
+		"addr", p.addr,
+		"upstream", p.upstream.String(),
+		"auth_mode", p.authMode(),
+		"group_token_auth", p.groupTokenSecret != "",
+	)
+
+	if p.groupTokenSecret == "" {
+		p.log.Warn("CREDPROXY_GROUP_TOKEN_SECRET is not set: any caller that can reach the proxy may name any group in X-Kraclaw-Group and use that group's stored credential; set the secret to require a capability token")
+	}
 
 	errCh := make(chan error, 1)
 
@@ -336,6 +361,7 @@ func (p *Proxy) newReverseProxy() *httputil.ReverseProxy {
 				pr.Out.Header.Del("Transfer-Encoding")
 				pr.Out.Header.Del("X-Kraclaw-Group")
 				pr.Out.Header.Del("X-Kraclaw-Provider")
+				pr.Out.Header.Del(grouptoken.HeaderGroupToken)
 
 				// Inject provider-specific auth headers.
 				switch rd.cred.Provider {
@@ -391,6 +417,12 @@ func (p *Proxy) newReverseProxy() *httputil.ReverseProxy {
 			pr.Out.Header.Del("Keep-Alive")
 			pr.Out.Header.Del("Transfer-Encoding")
 
+			// Internal routing headers are not part of the provider API; never
+			// leak the tenant identity to the upstream.
+			pr.Out.Header.Del("X-Kraclaw-Group")
+			pr.Out.Header.Del("X-Kraclaw-Provider")
+			pr.Out.Header.Del(grouptoken.HeaderGroupToken)
+
 			// API key mode: strip incoming auth, inject real key.
 			pr.Out.Header.Del("X-Api-Key")
 			pr.Out.Header.Del("Authorization")
@@ -404,35 +436,51 @@ func (p *Proxy) newReverseProxy() *httputil.ReverseProxy {
 			)
 
 			if resp.StatusCode >= 400 {
-				// Cap buffering at 64 KiB: a hostile or misbehaving upstream
-				// streaming an unbounded error body must not OOM the proxy.
-				body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes+1))
+				// Buffer at most maxUpstreamErrorBodyBytes+1: a hostile or
+				// misbehaving upstream streaming an unbounded error body must
+				// not OOM the proxy. The cap bounds OUR buffering and the
+				// logged preview only — the caller always receives the upstream
+				// body unmodified. Re-serving a truncated prefix (the previous
+				// behaviour) handed back a body that contradicted the response:
+				// cut-off JSON does not decode, and a cut-off
+				// Content-Encoding: gzip stream fails its checksum, so the
+				// provider's actual error text never reached the agent.
+				prefix, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes+1))
 				if err != nil {
+					_ = resp.Body.Close()
+
 					return fmt.Errorf("read upstream error body: %w", err)
 				}
 
-				_ = resp.Body.Close()
+				logBody := prefix
 
-				if len(body) > maxUpstreamErrorBodyBytes {
-					// Body exceeded the cap: restore the already-buffered prefix as a.
-					p.log.Warn("upstream error body exceeded buffer cap, truncating",
+				if len(prefix) > maxUpstreamErrorBodyBytes {
+					logBody = prefix[:maxUpstreamErrorBodyBytes]
+
+					p.log.Warn("upstream error body exceeded buffer cap; streaming the remainder unmodified",
 						"status", resp.StatusCode,
 						"content_type", resp.Header.Get("Content-Type"),
+						"content_encoding", resp.Header.Get("Content-Encoding"),
 						"upstream_host", resp.Request.URL.Host,
 						"path", resp.Request.URL.Path,
-						"buffered_bytes", len(body),
+						"buffered_bytes", len(prefix),
 					)
 
-					body = body[:maxUpstreamErrorBodyBytes]
-				}
+					// Replay what was read, then the rest of the body. Length
+					// headers are left alone: the payload the caller receives is
+					// byte-for-byte the upstream's.
+					original := resp.Body
 
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
-				resp.Header.Del("Content-Length")
+					resp.Body = &prefixedReadCloser{
+						Reader: io.MultiReader(bytes.NewReader(prefix), original),
+						Closer: original,
+					}
+				} else {
+					_ = resp.Body.Close()
 
-				logBody := body
-				if len(logBody) > maxUpstreamErrorBodyBytes {
-					logBody = logBody[:maxUpstreamErrorBodyBytes]
+					resp.Body = io.NopCloser(bytes.NewReader(prefix))
+					resp.ContentLength = int64(len(prefix))
+					resp.Header.Del("Content-Length")
 				}
 
 				p.log.Warn("upstream error response",
@@ -474,23 +522,37 @@ func (p *Proxy) newReverseProxy() *httputil.ReverseProxy {
 }
 
 func upstreamPath(basePath, requestPath string, authMode AuthMode) string {
-	path := requestPath
+	reqPath := requestPath
 	if authMode == AuthModeChatGPT {
-		path = strings.TrimPrefix(path, "/v1")
-		if path == "" {
-			path = "/"
+		reqPath = strings.TrimPrefix(reqPath, "/v1")
+		if reqPath == "" {
+			reqPath = "/"
 		}
 	}
 
 	if basePath == "" || basePath == "/" {
-		return path
+		return reqPath
 	}
 
-	if path == "" || path == "/" {
-		return basePath
+	base := "/" + strings.Trim(basePath, "/")
+
+	if reqPath == "" || reqPath == "/" {
+		return base
 	}
 
-	return strings.TrimRight(basePath, "/") + "/" + strings.TrimLeft(path, "/")
+	// The request path is caller-controlled, so resolve "." and ".." segments
+	// before joining: the result must stay inside basePath instead of letting
+	// the agent reach another endpoint on the same upstream host.
+	cleaned := path.Clean(base + "/" + strings.TrimLeft(reqPath, "/"))
+	if cleaned != base && !strings.HasPrefix(cleaned, base+"/") {
+		return base
+	}
+
+	if strings.HasSuffix(reqPath, "/") && cleaned != base {
+		cleaned += "/"
+	}
+
+	return cleaned
 }
 
 func (p *Proxy) metricsMiddleware(next http.Handler) http.Handler {
@@ -537,13 +599,52 @@ func (p *Proxy) hostGuard(next http.Handler) http.Handler {
 	})
 }
 
+// groupTokenGuard enforces that a caller naming a group proves possession of
+// that group's capability token before any credential is resolved for it.
+//
+// Without this check X-Kraclaw-Group is an unauthenticated tenant selector: any
+// pod that can reach the proxy (every sandbox runs untrusted instructions by
+// design) could name another group and have that group's stored provider key
+// injected into its own outbound request. With CREDPROXY_GROUP_TOKEN_SECRET set,
+// the header is only honoured together with a token the sandbox cannot mint for
+// a group it was not created for.
+//
+// Requests without the group header stay on the platform-credential path, which
+// is not a cross-tenant boundary: it resolves the deployment's own key.
+func (p *Proxy) groupTokenGuard(next http.Handler) http.Handler {
+	if p.groupTokenSecret == "" {
+		return next
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		groupJID := r.Header.Get(grouptoken.HeaderGroup)
+		if groupJID == "" {
+			next.ServeHTTP(w, r)
+
+			return
+		}
+
+		if !grouptoken.Verify(p.groupTokenSecret, groupJID, r.Header.Get(grouptoken.HeaderGroupToken)) {
+			p.log.Warn("rejected request without a valid group capability token",
+				"group", groupJID,
+				"remote_addr", r.RemoteAddr,
+			)
+			http.Error(w, "Forbidden: invalid group capability token", http.StatusForbidden)
+
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 // credentialMiddleware resolves credentials before the reverse proxy Director...
 func (p *Proxy) credentialMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		groupJID := r.Header.Get("X-Kraclaw-Group")
+		groupJID := r.Header.Get(grouptoken.HeaderGroup)
 
 		if p.resolver != nil && groupJID != "" {
-			requestedProvider := r.Header.Get("X-Kraclaw-Provider")
+			requestedProvider := r.Header.Get(grouptoken.HeaderProvider)
 
 			cred, err := p.resolver.Resolve(r.Context(), groupJID, requestedProvider)
 			if err != nil {
@@ -589,6 +690,14 @@ func (p *Proxy) credentialMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// prefixedReadCloser replays bytes already read from a body ahead of the
+// remaining stream, so a caller sees the whole payload after the proxy has
+// inspected only its prefix.
+type prefixedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 type responseWriter struct {

@@ -17,6 +17,7 @@ import (
 	agentsandboxv1alpha1 "sigs.k8s.io/agent-sandbox/api/v1alpha1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 	"github.com/johanssonvincent/kraclaw/internal/ipc"
 	"github.com/johanssonvincent/kraclaw/internal/provider"
 	"github.com/johanssonvincent/kraclaw/internal/store"
@@ -46,6 +47,7 @@ type Controller struct {
 	natsURL          string
 	proxyURL         string
 	natsAuthSecret   string
+	groupTokenSecret string
 	fastStartEnabled bool
 	log              *slog.Logger
 }
@@ -64,6 +66,10 @@ type SandboxConfig struct {
 	GroupsPVC       string // PVC for per-group workspace (default: kraclaw-groups)
 	DataPVC         string // PVC for read-only global config (default: kraclaw-data)
 	ContainerConfig *store.ContainerConfig
+
+	// AllowedMountRoots bounds the host paths that ContainerConfig may mount.
+	// Empty means no additional hostPath mounts are permitted at all.
+	AllowedMountRoots []string
 }
 
 // Validate checks that required SandboxConfig fields are set.
@@ -74,6 +80,21 @@ func (c *SandboxConfig) Validate() error {
 
 	if c.GroupJID == "" {
 		return fmt.Errorf("sandbox: GroupJID is required")
+	}
+
+	if err := c.ContainerConfig.Validate(); err != nil {
+		return fmt.Errorf("sandbox: %w", err)
+	}
+
+	// HostPath mounts hand the pod whatever the kubelet can read at that path,
+	// so they are constrained to deployment-owned roots. This runs before any
+	// resource is created: a rejected mount must not leave a half-built sandbox.
+	if c.ContainerConfig != nil {
+		for i, mount := range c.ContainerConfig.AdditionalMounts {
+			if err := mount.ValidateAllowedRoot(c.AllowedMountRoots); err != nil {
+				return fmt.Errorf("sandbox: additional mount %d: %w", i, err)
+			}
+		}
 	}
 
 	return nil
@@ -107,6 +128,7 @@ func New(
 	agentImages map[string]string,
 	natsURL, proxyURL, natsAuthSecret string,
 	fastStartEnabled bool,
+	groupTokenSecret string,
 ) (*Controller, error) {
 	if clientset == nil {
 		return nil, fmt.Errorf("sandbox: kubernetes clientset is required")
@@ -125,6 +147,7 @@ func New(
 		natsURL:          natsURL,
 		proxyURL:         proxyURL,
 		natsAuthSecret:   natsAuthSecret,
+		groupTokenSecret: groupTokenSecret,
 		fastStartEnabled: fastStartEnabled,
 		log:              slog.Default().With("component", "sandbox"),
 	}, nil
@@ -351,6 +374,13 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		{Name: "KRACLAW_GROUP", Value: cfg.GroupJID},
 	}
 
+	// The proxy only honours X-Kraclaw-Group together with this token. It is
+	// derived from the shared secret and this sandbox's group, so a compromised
+	// sandbox can use its own credential but cannot mint another group's.
+	if token := grouptoken.Token(c.groupTokenSecret, cfg.GroupJID); token != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "KRACLAW_GROUP_TOKEN", Value: token})
+	}
+
 	if c.natsAuthSecret != "" {
 		envVars = append(envVars,
 			corev1.EnvVar{
@@ -551,6 +581,14 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 	return sb, nil
 }
 
+// sandboxToStatus maps a Sandbox resource to a SandboxStatus.
+//
+// Terminal state comes from the operator's dedicated Finished condition, whose
+// reasons are PodSucceeded/PodFailed. The Ready condition only ever reports
+// readiness (reason DependenciesReady/DependenciesNotReady), so keying terminal
+// state off Ready meant a finished sandbox was reported as pending for its whole
+// life: CleanupOrphans never deleted it, HasActiveSandbox counted it as active
+// forever, and the group was never marked inactive.
 func sandboxToStatus(sandbox *agentsandboxv1alpha1.Sandbox) *SandboxStatus {
 	s := &SandboxStatus{
 		Name:  sandbox.Name,
@@ -558,21 +596,36 @@ func sandboxToStatus(sandbox *agentsandboxv1alpha1.Sandbox) *SandboxStatus {
 		State: StatePending,
 	}
 
-	for _, cond := range sandbox.Status.Conditions {
-		if cond.Type == string(agentsandboxv1alpha1.SandboxConditionReady) {
+	var finished *metav1.Condition
+
+	for i := range sandbox.Status.Conditions {
+		cond := &sandbox.Status.Conditions[i]
+
+		switch cond.Type {
+		case string(agentsandboxv1alpha1.SandboxConditionReady):
 			if cond.Status == metav1.ConditionTrue {
 				s.State = StateRunning
 				t := cond.LastTransitionTime.Time
 				s.StartTime = &t
-			} else if cond.Reason == "Succeeded" {
-				s.State = StateCompleted
-				t := cond.LastTransitionTime.Time
-				s.EndTime = &t
-			} else if cond.Reason == "Failed" {
-				s.State = StateFailed
-				t := cond.LastTransitionTime.Time
-				s.EndTime = &t
 			}
+		case string(agentsandboxv1alpha1.SandboxConditionFinished):
+			finished = cond
+		}
+	}
+
+	// Applied after the loop so condition ordering cannot let Ready overwrite a
+	// terminal state.
+	if finished != nil && finished.Status == metav1.ConditionTrue {
+		switch finished.Reason {
+		case agentsandboxv1alpha1.SandboxReasonPodSucceeded:
+			s.State = StateCompleted
+		case agentsandboxv1alpha1.SandboxReasonPodFailed:
+			s.State = StateFailed
+		}
+
+		if s.State == StateCompleted || s.State == StateFailed {
+			t := finished.LastTransitionTime.Time
+			s.EndTime = &t
 		}
 	}
 
