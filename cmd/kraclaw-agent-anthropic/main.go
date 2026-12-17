@@ -15,6 +15,7 @@ import (
 	"github.com/johanssonvincent/kraclaw/internal/contextfiles"
 	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 	"github.com/johanssonvincent/kraclaw/internal/mcp"
+	"github.com/johanssonvincent/kraclaw/internal/skills"
 	"github.com/johanssonvincent/kraclaw/internal/store"
 	"github.com/johanssonvincent/kraclaw/pkg/agent"
 )
@@ -281,6 +282,52 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 
 	systemPrompt = contextfiles.WithProjectContext(systemPrompt, contextFiles)
 
+	// Load skills from the workspace and keep a protected cache for hot-reload.
+	skillList, err := skills.LoadAll(workspacePath)
+	if err != nil {
+		log.Warn("failed to load skills", "error", err)
+	}
+
+	if len(skillList) > 0 {
+		log.Info("skills loaded", "count", len(skillList))
+	}
+
+	var (
+		skillMu    sync.RWMutex
+		skillCache = skillList
+	)
+
+	reloadSkills := func() {
+		list, err := skills.LoadAll(workspacePath)
+		if err != nil {
+			log.Warn("failed to reload skills", "error", err)
+
+			return
+		}
+
+		skillMu.Lock()
+		skillCache = list
+		skillMu.Unlock()
+
+		if len(list) > 0 {
+			log.Info("skills reloaded", "count", len(list))
+		}
+	}
+
+	buildSystemPrompt := func() string {
+		skillMu.RLock()
+		defer skillMu.RUnlock()
+
+		prompt := systemPrompt
+
+		skillsSummary := skills.FormatPromptSummary(skillCache)
+		if skillsSummary != "" {
+			prompt += "\n\n" + skillsSummary
+		}
+
+		return prompt
+	}
+
 	inputCh, ipcErrCh, err := ipc.ReadInput(ctx)
 	if err != nil {
 		return fmt.Errorf("read input: %w", err)
@@ -317,7 +364,7 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 				MaxTokens: maxTokens,
 				Messages:  msgs,
 				System: []anthropic.TextBlockParam{
-					{Type: "text", Text: systemPrompt},
+					{Type: "text", Text: buildSystemPrompt()},
 				},
 			})
 
@@ -417,6 +464,9 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 				model = payload.Model
 				log.Info("model updated", "model", model)
 			}
+
+		case "skill_reload":
+			reloadSkills()
 
 		case "shutdown":
 			log.Info("shutdown signal received")
