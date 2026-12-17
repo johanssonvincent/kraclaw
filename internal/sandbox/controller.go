@@ -86,6 +86,13 @@ func (c *SandboxConfig) Validate() error {
 		return fmt.Errorf("sandbox: %w", err)
 	}
 
+	// Reserved-path rejection lives on the write path, not on the shared
+	// ContainerConfig.Validate: Validate also runs on the database read path,
+	// where a legacy row must not be able to fail ListGroups.
+	if err := store.ValidateReservedMountPaths(c.ContainerConfig); err != nil {
+		return fmt.Errorf("sandbox: %w", err)
+	}
+
 	// HostPath mounts hand the pod whatever the kubelet can read at that path,
 	// so they are constrained to deployment-owned roots. This runs before any
 	// resource is created: a rejected mount must not leave a half-built sandbox.
@@ -404,9 +411,6 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		)
 	}
 
-	// Determine HOME path for session mount.
-	homePath := "/home/nonroot"
-
 	switch providerID {
 	case provider.ProviderOpenAI:
 		model := ""
@@ -415,7 +419,7 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		}
 
 		envVars = append(envVars, corev1.EnvVar{Name: "OPENAI_MODEL", Value: model})
-		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: "/home/nonroot"})
+		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: store.SandboxHomeDir})
 	case provider.ProviderAnthropic, "":
 		model := ""
 		if cfg.ContainerConfig != nil {
@@ -423,7 +427,7 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		}
 
 		envVars = append(envVars, corev1.EnvVar{Name: "ANTHROPIC_MODEL", Value: model})
-		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: "/home/nonroot"})
+		envVars = append(envVars, corev1.EnvVar{Name: "HOME", Value: store.SandboxHomeDir})
 	default:
 		return nil, fmt.Errorf("sandbox: unsupported provider %q", providerID)
 	}
@@ -474,22 +478,22 @@ func (c *Controller) buildSandbox(name string, cfg SandboxConfig) (*agentsandbox
 		Name:            "agent",
 		Image:           image,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		WorkingDir:      "/workspace",
+		WorkingDir:      store.SandboxWorkspaceMountPath,
 		Env:             envVars,
 		VolumeMounts: []corev1.VolumeMount{
 			{
 				Name:        "sessions",
-				MountPath:   homePath + "/.claude",
+				MountPath:   store.SandboxSessionMountPath,
 				SubPathExpr: "$(GROUP_FOLDER)/.claude",
 			},
 			{
 				Name:        "groups",
-				MountPath:   "/workspace",
+				MountPath:   store.SandboxWorkspaceMountPath,
 				SubPathExpr: "$(GROUP_FOLDER)",
 			},
 			{
 				Name:      "data",
-				MountPath: "/config",
+				MountPath: store.SandboxConfigMountPath,
 				ReadOnly:  true,
 			},
 		},
