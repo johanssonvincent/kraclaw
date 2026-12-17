@@ -312,6 +312,7 @@ func (m *mockQueue) Close() error { return nil }
 // --- Mock IPC Broker ---
 
 type mockIPCBroker struct {
+	mu                  sync.Mutex
 	published           []*ipc.IPCMessage
 	inputSent           []*ipc.IPCMessage
 	subscribeCh         chan *ipc.IPCMessage // if set, SubscribeOutput returns this channel
@@ -354,8 +355,22 @@ func (m *mockIPCBroker) SendInput(ctx context.Context, group, agentID string, ms
 	if m.sendInputFn != nil {
 		return m.sendInputFn(ctx, group, agentID, msg)
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	m.inputSent = append(m.inputSent, msg)
+
 	return nil
+}
+
+// sentInputs returns a copy of the messages SendInput received, safe to read
+// while orchestrator goroutines are still sending.
+func (m *mockIPCBroker) sentInputs() []*ipc.IPCMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return append([]*ipc.IPCMessage(nil), m.inputSent...)
 }
 
 func (m *mockIPCBroker) ReadInput(_ context.Context, _, _ string) (<-chan *ipc.IPCMessage, error) {

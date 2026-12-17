@@ -25,6 +25,11 @@ const (
 	IPCSkillDelete   IPCMessageType = "skill_delete"
 	IPCSkillReload   IPCMessageType = "skill_reload"
 
+	// IPCApprovalRequest asks the orchestrator's approval gate to mediate an
+	// agent action; IPCApprovalResult carries the decision back to the agent.
+	IPCApprovalRequest IPCMessageType = "approval_request"
+	IPCApprovalResult  IPCMessageType = "approval_result"
+
 	// DefaultAgentID is the well-known agent identifier used for the primary.
 	DefaultAgentID = "main"
 )
