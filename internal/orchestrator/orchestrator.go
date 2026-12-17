@@ -1104,13 +1104,33 @@ func (o *Orchestrator) spawnAgent(ctx context.Context, chatJID string, group *st
 
 	// Subscribe to IPC output BEFORE spawning the watcher goroutine and BEFORE
 	// SendInput, so we cannot miss the agent's first output (race fix).
-	outputCh, outputErrCh, err := o.ipc.SubscribeOutput(ctx, group.Folder)
+	//
+	// The subscription carries its own context because it is a live pull
+	// iterator on the group's durable consumer: it keeps fetching and acking
+	// output for as long as it lives. Tied to the orchestrator's context it
+	// outlived the watcher, so the next spawn for the group added a second
+	// subscriber that silently swallowed whatever it read.
+	//
+	// subCtx scopes the subscription only (creation here and re-creation on
+	// reconnect); the watcher's own work — deactivate, the post-deactivate
+	// recovery spawn, saveState and the liveness bookkeeping — runs on the
+	// orchestrator's context, so it outlives the subscription when the watcher
+	// returns and cancels subCtx.
+	subCtx, subCancel := context.WithCancel(ctx)
+
+	outputCh, outputErrCh, err := o.ipc.SubscribeOutput(subCtx, group.Folder)
 	if err != nil {
+		subCancel()
+
 		return nil, fmt.Errorf("subscribe output: %w", err)
 	}
+	// A spawn failure from here on must drop the subscription too.
+	sc.stage(func(context.Context) { subCancel() })
 
 	// Spawn watchGroupOutput directly to listen for agent output (no event channel).
 	go func(jid string, ch <-chan *ipc.IPCMessage, errCh <-chan error) {
+		defer subCancel()
+
 		defer func() {
 			if r := recover(); r != nil {
 				o.log.Error("panic in watchGroupOutput goroutine wrapper",
@@ -1118,7 +1138,7 @@ func (o *Orchestrator) spawnAgent(ctx context.Context, chatJID string, group *st
 			}
 		}()
 
-		o.watchGroupOutput(ctx, jid, ch, errCh)
+		o.watchGroupOutput(ctx, subCtx, jid, ch, errCh)
 	}(chatJID, outputCh, outputErrCh)
 
 	// Send initial messages via IPC so the agent can read them on startup.
@@ -1276,8 +1296,12 @@ func (o *Orchestrator) handleSandboxEvent(ctx context.Context, event sandbox.San
 	}
 }
 
-// watchGroupOutput subscribes to IPC output for a single group and processes ...
-func (o *Orchestrator) watchGroupOutput(ctx context.Context, chatJID string, ch <-chan *ipc.IPCMessage, errCh <-chan error) {
+// watchGroupOutput drains the agent's IPC output for a single group. ctx is
+// the orchestrator's context: it scopes everything the watcher does after the
+// subscription dies
+// (deactivate, recovery spawn, saveState, liveness). subCtx scopes the IPC
+// subscription itself — only the re-creation on reconnect runs on it.
+func (o *Orchestrator) watchGroupOutput(ctx context.Context, subCtx context.Context, chatJID string, ch <-chan *ipc.IPCMessage, errCh <-chan error) {
 	o.mu.Lock()
 	group, ok := o.registeredGroups[chatJID]
 	o.mu.Unlock()
@@ -1564,7 +1588,7 @@ func (o *Orchestrator) watchGroupOutput(ctx context.Context, chatJID string, ch 
 					case <-time.After(delay):
 					}
 
-					newCh, newErrCh, err := o.ipc.SubscribeOutput(ctx, group.Folder)
+					newCh, newErrCh, err := o.ipc.SubscribeOutput(subCtx, group.Folder)
 					if err == nil {
 						ch = newCh
 						errCh = newErrCh

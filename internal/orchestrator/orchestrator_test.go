@@ -1671,7 +1671,7 @@ func TestDeactivate_RollsBackCursorToConfirmed(t *testing.T) {
 	close(ipcCh)
 	b.subscribeCh = ipcCh
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", ipcCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", ipcCh, make(chan error))
 
 	// Agent cursor should be rolled back to confirmed.
 	o.mu.Lock()
@@ -1742,7 +1742,7 @@ func TestDeactivate_PendingMessagesTriggersReprocessing(t *testing.T) {
 	close(ipcCh)
 	b.subscribeCh = ipcCh
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", ipcCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", ipcCh, make(chan error))
 
 	// Wait for processGroupMessages goroutine to start (it calls GetMessagesSince).
 	<-processStarted
@@ -1803,7 +1803,7 @@ func TestDeactivate_PendingCheckFailedTriggersReprocessing(t *testing.T) {
 	close(ipcCh)
 	b.subscribeCh = ipcCh
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", ipcCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", ipcCh, make(chan error))
 
 	// processGroupMessages must have been triggered even though the pending check failed.
 	select {
@@ -1841,7 +1841,7 @@ func TestDeactivate_NoRollbackWhenCursorsMatch(t *testing.T) {
 	close(ipcCh)
 	b.subscribeCh = ipcCh
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", ipcCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", ipcCh, make(chan error))
 
 	// Cursor should remain unchanged.
 	agent := o.lastAgentTimestamp["group1@g.us"]
@@ -1952,7 +1952,7 @@ func TestWatchGroupOutput_StartupTimeoutDeactivatesGroupWhenPodNeverStarts(t *te
 	b.subscribeCh = ipcCh
 
 	// watchGroupOutput should block until the startup timeout fires, then deactivate.
-	o.watchGroupOutput(context.Background(), "group1@g.us", ipcCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", ipcCh, make(chan error))
 
 	// Group should be deactivated.
 	if q.active["group1@g.us"] {
@@ -2000,7 +2000,7 @@ func TestWatchGroupOutput_StartupTimeoutNotFiredWhenAgentConnects(t *testing.T) 
 	close(ipcCh)
 	b.subscribeCh = ipcCh
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", ipcCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", ipcCh, make(chan error))
 
 	// Group should be deactivated by normal agent shutdown, not by startup timeout.
 	// The cursor should NOT be rolled back because confirmedTs == agentTs.
@@ -2329,7 +2329,7 @@ func TestWatchGroupOutput_NilSandboxNoPanic(t *testing.T) {
 	}()
 
 	// This must not panic even though o.sandbox is nil.
-	o.watchGroupOutput(context.Background(), "group1@g.us", ipcCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", ipcCh, make(chan error))
 }
 
 // --- BUG-03: DeleteStreams on shutdown test ---
@@ -2843,7 +2843,7 @@ func TestWatchGroupOutput_ReconnectSuccess(t *testing.T) {
 		close(channel2)
 	}()
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", channel1, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", channel1, make(chan error))
 
 	// SubscribeOutput must have been called exactly once — the reconnect call.
 	if subCalls != 1 {
@@ -2888,7 +2888,7 @@ func TestWatchGroupOutput_ReconnectExhaustedLogsLastError(t *testing.T) {
 	channel1 := make(chan *ipc.IPCMessage)
 	close(channel1)
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", channel1, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", channel1, make(chan error))
 
 	// After all reconnect delays are exhausted, the group must be deactivated.
 	if q.active["group1@g.us"] {
@@ -3084,7 +3084,7 @@ func TestWatchGroupOutput_ReconnectUsesGroupFolder(t *testing.T) {
 	initialCh := make(chan *ipc.IPCMessage)
 	close(initialCh)
 
-	o.watchGroupOutput(context.Background(), "group1@g.us", initialCh, make(chan error))
+	o.watchGroupOutput(context.Background(), context.Background(), "group1@g.us", initialCh, make(chan error))
 
 	if reconnectGroup != group.Folder {
 		t.Errorf("SubscribeOutput reconnect arg = %q, want group.Folder %q (was chatJID %q before fix)", reconnectGroup, group.Folder, group.JID)
