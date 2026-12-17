@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/johanssonvincent/kraclaw/internal/approval"
 	"github.com/johanssonvincent/kraclaw/internal/auth"
 	"github.com/johanssonvincent/kraclaw/internal/channel"
 	"github.com/johanssonvincent/kraclaw/internal/config"
@@ -61,6 +62,9 @@ type Orchestrator struct {
 
 	channels []channel.Channel
 	registry *channel.Registry
+
+	// approvalGate mediates agent actions that need user approval.
+	approvalGate *approval.Gate
 
 	// State loaded from MySQL router_state on startup.
 	lastTimestamp          time.Time
@@ -161,6 +165,7 @@ func New(
 		ipc:                    broker,
 		sandbox:                sc,
 		registry:               reg,
+		approvalGate:           approval.New(cfg.Approval),
 		providers:              provider.NewRegistry(),
 		listDynamicModels:      listDynamicModels,
 		lastAgentTimestamp:     make(map[string]time.Time),
@@ -861,6 +866,10 @@ func (o *Orchestrator) processGroupMessages(ctx context.Context, chatJID string,
 	if err != nil {
 		return false, fmt.Errorf("get messages since: %w", err)
 	}
+
+	// "approve"/"deny" chat replies decide pending approval requests instead
+	// of being forwarded to the agent as conversation.
+	messages = o.interceptApprovalReplies(ctx, chatJID, messages)
 
 	if len(messages) == 0 {
 		return false, nil
@@ -1857,11 +1866,195 @@ func (o *Orchestrator) handleIPCMessage(ctx context.Context, chatJID string, gro
 
 		return true
 
+	case ipc.IPCApprovalRequest:
+		// The agent wants a gated action approved before it proceeds. The
+		// broker wraps the agent's outbound text as {"text": "..."}; the
+		// inner JSON carries the action and description.
+		var envelope struct {
+			Text string `json:"text"`
+		}
+
+		if err := json.Unmarshal(msg.Payload, &envelope); err != nil {
+			o.log.Error("failed to unmarshal approval request envelope", "error", err)
+
+			return false
+		}
+
+		var payload struct {
+			Action      string `json:"action"`
+			Description string `json:"description"`
+		}
+
+		if err := json.Unmarshal([]byte(envelope.Text), &payload); err != nil {
+			o.log.Error("failed to unmarshal approval request payload", "error", err)
+
+			return false
+		}
+
+		o.handleApprovalRequest(ctx, chatJID, msg.AgentID, payload.Action, payload.Description)
+
+		return false
+
 	default:
 		o.log.Warn("unknown IPC message type", "type", msg.Type, "group", group.Name)
 	}
 
 	return false
+}
+
+// handleApprovalRequest submits an approval request, prompts the group to
+// decide, and reports the decision back to the agent. The wait runs in a
+// goroutine so the watcher keeps draining the agent's output.
+func (o *Orchestrator) handleApprovalRequest(ctx context.Context, chatJID, agentID, action, description string) {
+	req := &approval.Request{
+		GroupJID:    chatJID,
+		AgentID:     agentID,
+		Action:      approval.Action(action),
+		Description: description,
+	}
+
+	submitted, err := o.approvalGate.Submit(req)
+	if err != nil {
+		o.log.Error("failed to submit approval request", "error", err)
+
+		o.sendApprovalResult(ctx, chatJID, agentID, "", false, "error")
+
+		return
+	}
+
+	if submitted.Status != approval.StatusPending {
+		// Gate disabled, action ungated, or auto-approved: no user input needed.
+		o.sendApprovalResult(ctx, chatJID, agentID, submitted.ID,
+			submitted.Status == approval.StatusApproved, submitted.ApprovedBy)
+
+		return
+	}
+
+	if err := o.router.RouteOutbound(ctx, chatJID, approval.FormatApprovalPrompt(submitted)); err != nil {
+		o.log.Error("failed to send approval prompt", "group", chatJID, "error", err)
+	}
+
+	go func() {
+		res, err := o.approvalGate.Wait(ctx, submitted)
+		if err != nil {
+			o.sendApprovalResult(ctx, chatJID, agentID, submitted.ID, false, "cancelled")
+
+			return
+		}
+
+		approved := res.Status == approval.StatusApproved
+
+		o.sendApprovalResult(ctx, chatJID, agentID, res.ID, approved, res.ApprovedBy)
+
+		decision := "denied"
+		if approved {
+			decision = "approved"
+		}
+
+		if err := o.router.RouteOutbound(ctx, chatJID,
+			fmt.Sprintf("Approval %s: %s", decision, submitted.Description)); err != nil {
+			o.log.Error("failed to send approval decision", "group", chatJID, "error", err)
+		}
+	}()
+}
+
+// sendApprovalResult reports an approval decision back to the agent.
+func (o *Orchestrator) sendApprovalResult(ctx context.Context, chatJID, agentID, reqID string, approved bool, by string) {
+	payload, err := json.Marshal(map[string]any{
+		"id":       reqID,
+		"approved": approved,
+		"by":       by,
+	})
+	if err != nil {
+		o.log.Error("failed to marshal approval result", "error", err)
+
+		return
+	}
+
+	group, ok := o.registeredGroups[chatJID]
+	if !ok {
+		o.log.Warn("approval result for unregistered group", "group", chatJID)
+
+		return
+	}
+
+	if err := o.ipc.SendInput(ctx, group.Folder, agentID, &ipc.IPCMessage{
+		Group:   group.Folder,
+		AgentID: agentID,
+		Type:    ipc.IPCApprovalResult,
+		Payload: payload,
+	}); err != nil {
+		o.log.Error("failed to send approval result", "group", chatJID, "error", err)
+	}
+}
+
+// interceptApprovalReplies consumes "approve"/"deny" chat replies that decide
+// the group's most recent pending approval request and drops them from the
+// batch forwarded to the agent. Other messages pass through untouched.
+func (o *Orchestrator) interceptApprovalReplies(ctx context.Context, chatJID string, messages []store.Message) []store.Message {
+	if o.approvalGate == nil || !o.approvalGate.Enabled() {
+		return messages
+	}
+
+	out := messages[:0:0]
+
+	for _, m := range messages {
+		decision := strings.ToLower(strings.TrimSpace(m.Content))
+
+		if decision != "approve" && decision != "deny" {
+			out = append(out, m)
+
+			continue
+		}
+
+		req := o.latestPendingRequest(chatJID)
+		if req == nil {
+			out = append(out, m)
+
+			continue
+		}
+
+		var err error
+
+		if decision == "approve" {
+			err = o.approvalGate.Approve(req.ID, m.Sender)
+		} else {
+			err = o.approvalGate.Deny(req.ID, m.Sender)
+		}
+
+		if err != nil {
+			o.log.Warn("approval decision failed", "group", chatJID, "id", req.ID, "error", err)
+
+			out = append(out, m)
+
+			continue
+		}
+
+		word := "denied"
+		if decision == "approve" {
+			word = "approved"
+		}
+
+		if err := o.router.RouteOutbound(ctx, chatJID, fmt.Sprintf("%s %s", word, req.ID)); err != nil {
+			o.log.Error("failed to send approval ack", "group", chatJID, "error", err)
+		}
+	}
+
+	return out
+}
+
+// latestPendingRequest returns the most recently created pending request for
+// the group, or nil when none is pending.
+func (o *Orchestrator) latestPendingRequest(chatJID string) *approval.Request {
+	var latest *approval.Request
+
+	for _, req := range o.approvalGate.PendingRequests(chatJID) {
+		if latest == nil || req.CreatedAt.After(latest.CreatedAt) {
+			latest = req
+		}
+	}
+
+	return latest
 }
 
 // hasTriggerMessage checks whether any message in the batch matches the group's

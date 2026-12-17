@@ -7,6 +7,7 @@ import (
 
 	"github.com/kelseyhightower/envconfig"
 
+	"github.com/johanssonvincent/kraclaw/internal/approval"
 	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 )
 
@@ -23,6 +24,7 @@ type Config struct {
 	Metrics   MetricsConfig
 	Logging   LoggingConfig
 	Channels  ChannelsConfig
+	Approval  approval.Config
 }
 
 type ServerConfig struct {
