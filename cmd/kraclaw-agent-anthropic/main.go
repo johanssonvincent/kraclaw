@@ -348,14 +348,27 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 		return fmt.Errorf("read input: %w", err)
 	}
 
+	// pendingInputs buffers input received while waiting for an approval
+	// decision; the loop replays it after the tool call completes.
+	var pendingInputs []*agent.InboundMessage
+
 	for {
-		msg, err := agent.WaitForInput(ctx, inputCh, ipcErrCh)
-		if err != nil {
-			return err
-		}
-		// nil message: the IPC reader shut down cleanly (context cancelled).
-		if msg == nil {
-			return nil
+		var msg *agent.InboundMessage
+
+		if len(pendingInputs) > 0 {
+			msg = pendingInputs[0]
+			pendingInputs = pendingInputs[1:]
+		} else {
+			var err error
+
+			msg, err = agent.WaitForInput(ctx, inputCh, ipcErrCh)
+			if err != nil {
+				return err
+			}
+			// nil message: the IPC reader shut down cleanly (context cancelled).
+			if msg == nil {
+				return nil
+			}
 		}
 
 		switch msg.Type {
@@ -431,6 +444,30 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 				}
 
 				log.Info("calling mcp tool", "name", toolCall.Name, "args", toolCall.Args)
+
+				// Gate the tool call through the orchestrator's approval gate.
+				// The gate auto-approves actions it does not guard, so this is
+				// a no-op round trip for ungated tools. An IPC error fails
+				// open (logged); only an explicit denial stops the call.
+				approved, gateErr := requestToolApproval(ctx, ipc, inputCh, ipcErrCh, &pendingInputs, toolCall)
+				if gateErr != nil {
+					log.Error("approval gate failed", "tool", toolCall.Name, "error", gateErr)
+				} else if !approved {
+					log.Info("mcp tool call denied by approval gate", "tool", toolCall.Name)
+
+					if sendErr := ipc.SendOutput(ctx, &agent.OutboundMessage{
+						Type: "message",
+						Text: fmt.Sprintf("Tool %s was denied by the approval gate.", toolCall.Name),
+					}); sendErr != nil {
+						log.Error("failed to send denial message", "error", sendErr)
+					}
+
+					history = append(history, anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
+					history = append(history, anthropic.NewAssistantMessage(anthropic.NewTextBlock(fullResponse)))
+					history = append(history, anthropic.NewUserMessage(anthropic.NewTextBlock("Tool result: denied by approval gate")))
+
+					continue
+				}
 
 				result, err := mcpClient.CallTool(ctx, toolCall.Name, toolCall.Args)
 				if err != nil {
@@ -587,6 +624,67 @@ func initSearchClient() *tools.SearchClient {
 	engineID := os.Getenv("KRACLAW_SEARCH_ENGINE_ID") // For Google Custom Search.
 
 	return tools.NewSearchClient(tools.Provider(provider), apiKey, engineID)
+}
+
+// requestToolApproval sends an approval_request for a tool call and waits for
+// the orchestrator's approval_result. Input received while waiting is buffered
+// so the main loop replays it after the tool call completes.
+func requestToolApproval(ctx context.Context, ipc *agent.IPCClient, inputCh <-chan *agent.InboundMessage, ipcErrCh <-chan error, buffered *[]*agent.InboundMessage, tc *toolCall) (bool, error) {
+	payload, err := json.Marshal(map[string]string{
+		"action":      tc.Name,
+		"description": summarizeToolArgs(tc),
+	})
+	if err != nil {
+		return false, fmt.Errorf("marshal approval request: %w", err)
+	}
+
+	if err := ipc.SendOutput(ctx, &agent.OutboundMessage{
+		Type: "approval_request",
+		Text: string(payload),
+	}); err != nil {
+		return false, fmt.Errorf("send approval request: %w", err)
+	}
+
+	for {
+		msg, err := agent.WaitForInput(ctx, inputCh, ipcErrCh)
+		if err != nil {
+			return false, err
+		}
+
+		if msg == nil {
+			return false, fmt.Errorf("ipc reader shut down while waiting for approval")
+		}
+
+		if msg.Type != "approval_result" {
+			*buffered = append(*buffered, msg)
+
+			continue
+		}
+
+		var res struct {
+			Approved bool `json:"approved"`
+		}
+
+		if err := json.Unmarshal(msg.Payload, &res); err != nil {
+			return false, fmt.Errorf("decode approval result: %w", err)
+		}
+
+		return res.Approved, nil
+	}
+}
+
+// summarizeToolArgs renders tool arguments for the approval prompt.
+func summarizeToolArgs(tc *toolCall) string {
+	argsJSON, err := json.Marshal(tc.Args)
+	if err != nil {
+		return tc.Name
+	}
+
+	if len(argsJSON) > 500 {
+		return string(argsJSON[:500]) + "..."
+	}
+
+	return string(argsJSON)
 }
 
 // handleToolCall processes a built-in tool call and returns the result text
