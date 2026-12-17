@@ -190,7 +190,8 @@ func TestUpstreamErrorResponseBodyIsRestored(t *testing.T) {
 }
 
 func TestUpstreamErrorResponseBodyTooLarge(t *testing.T) {
-	// Create an error response that's larger than our 64KiB cap
+	// Larger than maxUpstreamErrorBodyBytes: the cap bounds the proxy's own
+	// buffering and log preview, never the payload handed to the caller.
 	largeBody := strings.Repeat("error body content that's quite long ", 1000)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -209,10 +210,10 @@ func TestUpstreamErrorResponseBodyTooLarge(t *testing.T) {
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", w.Code)
 	}
-	// Should still get the original body, just potentially truncated for logging
+	// A truncated body cannot be parsed by the caller: it must arrive whole.
 	body, _ := io.ReadAll(w.Body)
-	if len(body) == 0 {
-		t.Fatal("expected body to be returned")
+	if string(body) != largeBody {
+		t.Fatalf("body = %d bytes, want the %d byte upstream payload", len(body), len(largeBody))
 	}
 }
 

@@ -436,35 +436,51 @@ func (p *Proxy) newReverseProxy() *httputil.ReverseProxy {
 			)
 
 			if resp.StatusCode >= 400 {
-				// Cap buffering at 64 KiB: a hostile or misbehaving upstream
-				// streaming an unbounded error body must not OOM the proxy.
-				body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes+1))
+				// Buffer at most maxUpstreamErrorBodyBytes+1: a hostile or
+				// misbehaving upstream streaming an unbounded error body must
+				// not OOM the proxy. The cap bounds OUR buffering and the
+				// logged preview only — the caller always receives the upstream
+				// body unmodified. Re-serving a truncated prefix (the previous
+				// behaviour) handed back a body that contradicted the response:
+				// cut-off JSON does not decode, and a cut-off
+				// Content-Encoding: gzip stream fails its checksum, so the
+				// provider's actual error text never reached the agent.
+				prefix, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBodyBytes+1))
 				if err != nil {
+					_ = resp.Body.Close()
+
 					return fmt.Errorf("read upstream error body: %w", err)
 				}
 
-				_ = resp.Body.Close()
+				logBody := prefix
 
-				if len(body) > maxUpstreamErrorBodyBytes {
-					// Body exceeded the cap: restore the already-buffered prefix as a.
-					p.log.Warn("upstream error body exceeded buffer cap, truncating",
+				if len(prefix) > maxUpstreamErrorBodyBytes {
+					logBody = prefix[:maxUpstreamErrorBodyBytes]
+
+					p.log.Warn("upstream error body exceeded buffer cap; streaming the remainder unmodified",
 						"status", resp.StatusCode,
 						"content_type", resp.Header.Get("Content-Type"),
+						"content_encoding", resp.Header.Get("Content-Encoding"),
 						"upstream_host", resp.Request.URL.Host,
 						"path", resp.Request.URL.Path,
-						"buffered_bytes", len(body),
+						"buffered_bytes", len(prefix),
 					)
 
-					body = body[:maxUpstreamErrorBodyBytes]
-				}
+					// Replay what was read, then the rest of the body. Length
+					// headers are left alone: the payload the caller receives is
+					// byte-for-byte the upstream's.
+					original := resp.Body
 
-				resp.Body = io.NopCloser(bytes.NewReader(body))
-				resp.ContentLength = int64(len(body))
-				resp.Header.Del("Content-Length")
+					resp.Body = &prefixedReadCloser{
+						Reader: io.MultiReader(bytes.NewReader(prefix), original),
+						Closer: original,
+					}
+				} else {
+					_ = resp.Body.Close()
 
-				logBody := body
-				if len(logBody) > maxUpstreamErrorBodyBytes {
-					logBody = logBody[:maxUpstreamErrorBodyBytes]
+					resp.Body = io.NopCloser(bytes.NewReader(prefix))
+					resp.ContentLength = int64(len(prefix))
+					resp.Header.Del("Content-Length")
 				}
 
 				p.log.Warn("upstream error response",
@@ -674,6 +690,14 @@ func (p *Proxy) credentialMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// prefixedReadCloser replays bytes already read from a body ahead of the
+// remaining stream, so a caller sees the whole payload after the proxy has
+// inspected only its prefix.
+type prefixedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 type responseWriter struct {
