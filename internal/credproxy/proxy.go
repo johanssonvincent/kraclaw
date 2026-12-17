@@ -21,6 +21,7 @@ import (
 	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 	"github.com/johanssonvincent/kraclaw/internal/metrics"
 	"github.com/johanssonvincent/kraclaw/internal/provider"
+	"github.com/johanssonvincent/kraclaw/internal/routing"
 )
 
 type resolvedCredential struct {
@@ -180,6 +181,10 @@ type Proxy struct {
 	// behaviour (any reachable caller may name any group) for single-tenant
 	// deployments that have not configured the secret yet.
 	groupTokenSecret string
+
+	// router selects and fails over providers for proxied requests. Nil
+	// means routing is disabled: the proxy honours the requested provider.
+	router *routing.Router
 }
 
 // New creates a new credential proxy from the given config.
@@ -197,6 +202,11 @@ func New(cfg config.ProxyConfig) (*Proxy, error) {
 		return nil, fmt.Errorf("credproxy: AnthropicAPIKey must be set (use NewMultiProviderProxy for per-group credentials)")
 	}
 
+	router, err := newProxyRouter(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Proxy{
 		upstream:         upstream,
 		allowedHost:      upstream.Host,
@@ -204,7 +214,19 @@ func New(cfg config.ProxyConfig) (*Proxy, error) {
 		addr:             cfg.Addr,
 		log:              slog.Default().With("component", "credproxy"),
 		groupTokenSecret: cfg.GroupTokenSecret,
+		router:           router,
 	}, nil
+}
+
+// newProxyRouter builds the provider router from the proxy config. An empty
+// strategy disables routing (nil router) and the proxy honours the requested
+// provider exactly as before.
+func newProxyRouter(cfg config.ProxyConfig) (*routing.Router, error) {
+	if !cfg.Routing.StrategyEnabled() {
+		return nil, nil
+	}
+
+	return routing.New(cfg.Routing, provider.NewRegistry())
 }
 
 // NewMultiProviderProxy creates a credential proxy that supports multiple.
@@ -234,6 +256,11 @@ func NewMultiProviderProxy(cfg config.ProxyConfig, resolver CredentialResolver) 
 		allowedHosts[u.Host] = true
 	}
 
+	router, err := newProxyRouter(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Proxy{
 		upstream:             upstream,
 		allowedHost:          upstream.Host,
@@ -243,6 +270,7 @@ func NewMultiProviderProxy(cfg config.ProxyConfig, resolver CredentialResolver) 
 		log:                  slog.Default().With("component", "credproxy"),
 		resolver:             resolver,
 		groupTokenSecret:     cfg.GroupTokenSecret,
+		router:               router,
 	}, nil
 }
 
@@ -252,13 +280,23 @@ func (p *Proxy) handler() http.Handler {
 	mux.HandleFunc("/healthz", p.handleHealthz)
 	mux.HandleFunc("/readyz", p.handleReadyz)
 	rp := p.newReverseProxy()
-	mux.Handle("/", p.metricsMiddleware(
+	core := p.metricsMiddleware(
 		p.hostGuard(
 			p.groupTokenGuard(
 				p.credentialMiddleware(rp),
 			),
 		),
-	))
+	)
+
+	// Provider routing: select and fail over providers for requests that do
+	// not pin X-Kraclaw-Provider, retrying 5xx across providers. Streaming is
+	// preserved: the retry wrapper's recorder implements Flush, which the
+	// reverse proxy calls for SSE.
+	if p.router != nil {
+		core = routing.NewRetryHandler(p.router, core.ServeHTTP)
+	}
+
+	mux.Handle("/", core)
 
 	return mux
 }
@@ -266,6 +304,10 @@ func (p *Proxy) handler() http.Handler {
 // Start begins serving the proxy. It blocks until the context is cancelled
 // or an error occurs.
 func (p *Proxy) Start(ctx context.Context) error {
+	if p.router != nil {
+		p.router.Start(ctx)
+	}
+
 	p.server = &http.Server{
 		Addr:              p.addr,
 		Handler:           p.handler(),

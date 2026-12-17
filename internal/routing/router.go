@@ -40,36 +40,36 @@ const (
 // Config holds routing configuration.
 type Config struct {
 	// Strategy defines the provider selection strategy.
-	Strategy Strategy `envconfig:"ROUTING_STRATEGY" default:"failover_only"`
+	Strategy Strategy `envconfig:"STRATEGY" default:"failover_only"`
 
 	// PrimaryProvider is the preferred provider.
-	PrimaryProvider string `envconfig:"ROUTING_PRIMARY_PROVIDER" default:"anthropic"`
+	PrimaryProvider string `envconfig:"PRIMARY_PROVIDER" default:"anthropic"`
 
 	// FailoverProviders is a comma-separated list of failover providers.
-	FailoverProviders string `envconfig:"ROUTING_FAILOVER_PROVIDERS" default:"openai"`
+	FailoverProviders string `envconfig:"FAILOVER_PROVIDERS" default:"openai"`
 
 	// MaxRetries is the maximum number of retries across providers.
-	MaxRetries int `envconfig:"ROUTING_MAX_RETRIES" default:"2"`
+	MaxRetries int `envconfig:"MAX_RETRIES" default:"2"`
 
 	// HealthCheckInterval is the interval between health checks.
-	HealthCheckInterval time.Duration `envconfig:"ROUTING_HEALTH_CHECK_INTERVAL" default:"60s"`
+	HealthCheckInterval time.Duration `envconfig:"HEALTH_CHECK_INTERVAL" default:"60s"`
 
 	// HealthCheckTimeout is the timeout for health check requests.
-	HealthCheckTimeout time.Duration `envconfig:"ROUTING_HEALTH_CHECK_TIMEOUT" default:"5s"`
+	HealthCheckTimeout time.Duration `envconfig:"HEALTH_CHECK_TIMEOUT" default:"5s"`
 
 	// UnhealthyThreshold is the number of consecutive failures before marking a provider unhealthy.
-	UnhealthyThreshold int `envconfig:"ROUTING_UNHEALTHY_THRESHOLD" default:"3"`
+	UnhealthyThreshold int `envconfig:"UNHEALTHY_THRESHOLD" default:"3"`
 
 	// HealthyThreshold is the number of consecutive successes before marking a provider healthy.
-	HealthyThreshold int `envconfig:"ROUTING_HEALTHY_THRESHOLD" default:"2"`
+	HealthyThreshold int `envconfig:"HEALTHY_THRESHOLD" default:"2"`
 
 	// EnableCostOptimization enables cost-based routing.
-	EnableCostOptimization bool `envconfig:"ROUTING_COST_OPTIMIZED" default:"false"`
+	EnableCostOptimization bool `envconfig:"COST_OPTIMIZED" default:"false"`
 
 	// Model is the model the routing decision is made for. Cost-optimized
 	// selection compares (provider, model) costs; without a model the
 	// cheapest entry across all models wins.
-	Model string `envconfig:"ROUTING_MODEL"`
+	Model string `envconfig:"MODEL"`
 }
 
 // ProviderCost holds cost information for a provider/model.
