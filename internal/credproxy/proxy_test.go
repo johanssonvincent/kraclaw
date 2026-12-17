@@ -190,7 +190,8 @@ func TestUpstreamErrorResponseBodyIsRestored(t *testing.T) {
 }
 
 func TestUpstreamErrorResponseBodyTooLarge(t *testing.T) {
-	// Create an error response that's larger than our 64KiB cap
+	// Larger than maxUpstreamErrorBodyBytes: the cap bounds the proxy's own
+	// buffering and log preview, never the payload handed to the caller.
 	largeBody := strings.Repeat("error body content that's quite long ", 1000)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -209,10 +210,10 @@ func TestUpstreamErrorResponseBodyTooLarge(t *testing.T) {
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", w.Code)
 	}
-	// Should still get the original body, just potentially truncated for logging
+	// A truncated body cannot be parsed by the caller: it must arrive whole.
 	body, _ := io.ReadAll(w.Body)
-	if len(body) == 0 {
-		t.Fatal("expected body to be returned")
+	if string(body) != largeBody {
+		t.Fatalf("body = %d bytes, want the %d byte upstream payload", len(body), len(largeBody))
 	}
 }
 
@@ -1065,6 +1066,78 @@ func TestProxy_ChatGPTAuthModeForwardsBearerToken(t *testing.T) {
 			}
 			if gotPath != tt.wantPath {
 				t.Errorf("ServeHTTP(group=%q) path = %q, want %q", tt.groupJID, gotPath, tt.wantPath)
+			}
+		})
+	}
+}
+
+// TestUpstreamPath_StaysWithinBasePath pins the joining rules for the
+// provider base path. A request path is caller-controlled (the sandbox sets
+// it), so dot segments must not be able to climb out of the base path and
+// reach a different endpoint on the same upstream host.
+func TestUpstreamPath_StaysWithinBasePath(t *testing.T) {
+	tests := []struct {
+		name        string
+		basePath    string
+		requestPath string
+		authMode    AuthMode
+		want        string
+	}{
+		{
+			name: "chatgpt strips the v1 prefix", basePath: "/backend-api/codex",
+			requestPath: "/v1/responses", authMode: AuthModeChatGPT,
+			want: "/backend-api/codex/responses",
+		},
+		{
+			name: "chatgpt bare v1 maps to the base", basePath: "/backend-api/codex",
+			requestPath: "/v1", authMode: AuthModeChatGPT,
+			want: "/backend-api/codex",
+		},
+		{
+			name: "no base path passes the path through", basePath: "",
+			requestPath: "/v1/messages", authMode: AuthModeAPIKey,
+			want: "/v1/messages",
+		},
+		{
+			name: "api key base path is prefixed", basePath: "/v1",
+			requestPath: "/messages", authMode: AuthModeAPIKey,
+			want: "/v1/messages",
+		},
+		{
+			name: "dot dot cannot escape a chatgpt base", basePath: "/backend-api/codex",
+			requestPath: "/v1/../../backend-api/conversations", authMode: AuthModeChatGPT,
+			want: "/backend-api/codex",
+		},
+		{
+			name: "dot dot cannot escape an api key base", basePath: "/v1",
+			requestPath: "/../../internal/admin", authMode: AuthModeAPIKey,
+			want: "/v1",
+		},
+		{
+			name: "dot dot inside the base is normalised", basePath: "/v1",
+			requestPath: "/models/../messages", authMode: AuthModeAPIKey,
+			want: "/v1/messages",
+		},
+		{
+			name: "single dot is normalised", basePath: "/v1",
+			requestPath: "/./messages", authMode: AuthModeAPIKey,
+			want: "/v1/messages",
+		},
+		{
+			name: "trailing slash is preserved", basePath: "/v1",
+			requestPath: "/messages/", authMode: AuthModeAPIKey,
+			want: "/v1/messages/",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := upstreamPath(tt.basePath, tt.requestPath, tt.authMode)
+			if got != tt.want {
+				t.Errorf("upstreamPath(%q, %q, %q) = %q, want %q",
+					tt.basePath, tt.requestPath, tt.authMode, got, tt.want)
 			}
 		})
 	}

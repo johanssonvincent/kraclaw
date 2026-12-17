@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/robfig/cron/v3"
@@ -31,6 +34,107 @@ type AdditionalMount struct {
 	ReadOnly      bool   `json:"readonly,omitempty"`
 }
 
+// Validate checks the shape of the configured additional mounts. It does not
+// decide which host paths are acceptable — that is a deployment policy, applied
+// with ValidateAllowedRoot before a pod is built. Called from
+// ParseContainerConfig so every entry point (gRPC, REST, MySQL reads) is covered.
+func (cc *ContainerConfig) Validate() error {
+	if cc == nil {
+		return nil
+	}
+
+	if cc.Timeout < 0 {
+		return fmt.Errorf("container config: timeout must not be negative")
+	}
+
+	seen := make(map[string]struct{}, len(cc.AdditionalMounts))
+
+	for i, mount := range cc.AdditionalMounts {
+		if err := mount.validateStructure(); err != nil {
+			return fmt.Errorf("container config: additional mount %d: %w", i, err)
+		}
+
+		containerPath := mount.ContainerPath
+		if containerPath == "" {
+			containerPath = mount.HostPath
+		}
+
+		if _, duplicate := seen[containerPath]; duplicate {
+			return fmt.Errorf("container config: additional mount %d: duplicate container path %q", i, containerPath)
+		}
+
+		seen[containerPath] = struct{}{}
+	}
+
+	return nil
+}
+
+// validateStructure rejects mount paths that cannot be made safe by policy:
+// they must be absolute, already clean, and never the filesystem root.
+func (m AdditionalMount) validateStructure() error {
+	if m.HostPath == "" {
+		return fmt.Errorf("hostPath is required")
+	}
+
+	if err := validateMountPath("hostPath", m.HostPath); err != nil {
+		return err
+	}
+
+	if m.ContainerPath != "" {
+		if err := validateMountPath("containerPath", m.ContainerPath); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func validateMountPath(field, value string) error {
+	if !filepath.IsAbs(value) {
+		return fmt.Errorf("%s %q must be an absolute path", field, value)
+	}
+
+	clean := filepath.Clean(value)
+	if clean != value {
+		return fmt.Errorf("%s %q must be a clean path (write %q instead)", field, value, clean)
+	}
+
+	if clean == string(filepath.Separator) {
+		return fmt.Errorf("%s must not be the filesystem root", field)
+	}
+
+	return nil
+}
+
+// ValidateAllowedRoot reports whether the mount's host path sits inside one of
+// the allowed roots. A host path mount is a node-level capability: the pod
+// inherits whatever the kubelet can read at that path, so the path must come
+// from a deployment-owned allowlist rather than from a request.
+func (m AdditionalMount) ValidateAllowedRoot(roots []string) error {
+	if err := m.validateStructure(); err != nil {
+		return err
+	}
+
+	if len(roots) == 0 {
+		return fmt.Errorf("hostPath mount %q is not permitted: no allowed mount roots configured (set SANDBOX_ALLOWED_MOUNT_ROOTS)", m.HostPath)
+	}
+
+	for _, root := range roots {
+		cleanRoot := filepath.Clean(root)
+
+		rel, err := filepath.Rel(cleanRoot, m.HostPath)
+		if err != nil {
+			continue
+		}
+
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("hostPath mount %q is outside the allowed mount roots %v", m.HostPath, roots)
+}
+
 // Group represents a registered chat group.
 type Group struct {
 	JID             string
@@ -43,7 +147,38 @@ type Group struct {
 	IsMain          bool
 }
 
-// Validate checks that required Group fields are set.
+// groupFolderMaxLen is the Kubernetes label-value limit. A group folder is used
+// verbatim as the value of the labelGroup label that selects a group's Sandbox
+// resources, so a longer value is rejected by the API server.
+const groupFolderMaxLen = 63
+
+// groupFolderRe matches exactly the characters a Kubernetes label value allows:
+// alphanumeric at both ends, with [A-Za-z0-9_.-] in between. It is deliberately
+// narrower than "anything but a separator", because the same string is also a
+// single element of the sessions/groups PVC path (the agent container's
+// SubPathExpr) and an unquoted shell word in the init container's `mkdir -p`,
+// where spaces, globs and command substitutions are split and expanded.
+var groupFolderRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$`)
+
+// validateGroupFolder rejects folders that register successfully but can never
+// run: a folder like "Team Alpha" passes the old non-empty check, then fails
+// every sandbox creation with an opaque 422 from the Kubernetes API server,
+// leaving the group listed and permanently un-runnable.
+func validateGroupFolder(folder string) error {
+	if len(folder) > groupFolderMaxLen {
+		return fmt.Errorf("group folder %q is %d characters, the maximum is %d",
+			folder, len(folder), groupFolderMaxLen)
+	}
+
+	if !groupFolderRe.MatchString(folder) {
+		return fmt.Errorf("group folder %q must be a label-safe name: letters, digits, '.', '_' or '-', starting and ending with a letter or digit", folder)
+	}
+
+	return nil
+}
+
+// Validate checks that required Group fields are set and that the folder is
+// usable as a label value and path element downstream.
 func (g *Group) Validate() error {
 	if g.JID == "" {
 		return fmt.Errorf("group JID is required")
@@ -51,6 +186,10 @@ func (g *Group) Validate() error {
 
 	if g.Folder == "" {
 		return fmt.Errorf("group folder is required")
+	}
+
+	if err := validateGroupFolder(g.Folder); err != nil {
+		return err
 	}
 
 	if g.RequiresTrigger && g.TriggerPattern == "" {
@@ -149,6 +288,68 @@ func (t *ScheduledTask) Validate() error {
 	return nil
 }
 
+// InitialNextRun computes the first time this task should run, given the moment
+// it was created. It is the creation-time counterpart of the scheduler's
+// per-run advance: without it a task is persisted with a NULL next_run, and
+// GetDueTasks only selects rows whose next_run is set and in the past.
+func (t *ScheduledTask) InitialNextRun(now time.Time) (*time.Time, error) {
+	switch t.ScheduleType {
+	case ScheduleCron:
+		sched, err := CronParser.Parse(t.ScheduleValue)
+		if err != nil {
+			return nil, fmt.Errorf("parse cron expression: %w", err)
+		}
+
+		next := sched.Next(now)
+
+		return &next, nil
+
+	case ScheduleInterval:
+		d, err := time.ParseDuration(t.ScheduleValue)
+		if err != nil {
+			return nil, fmt.Errorf("parse interval: %w", err)
+		}
+
+		if d <= 0 {
+			return nil, fmt.Errorf("interval %q must be positive", t.ScheduleValue)
+		}
+
+		// First run is one interval after creation, so a task created now does
+		// not fire immediately on the next poll.
+		next := now.Add(d)
+
+		return &next, nil
+
+	case ScheduleOnce:
+		at, err := time.Parse(time.RFC3339, t.ScheduleValue)
+		if err != nil {
+			return nil, fmt.Errorf("parse once schedule: %w", err)
+		}
+
+		return &at, nil
+
+	default:
+		return nil, fmt.Errorf("unknown schedule type %q", t.ScheduleType)
+	}
+}
+
+// EnsureNextRun fills in NextRun when it is unset, leaving an explicit value
+// untouched. Creation paths call it so every persisted task is schedulable.
+func (t *ScheduledTask) EnsureNextRun(now time.Time) error {
+	if t.NextRun != nil {
+		return nil
+	}
+
+	next, err := t.InitialNextRun(now)
+	if err != nil {
+		return fmt.Errorf("initial next run: %w", err)
+	}
+
+	t.NextRun = next
+
+	return nil
+}
+
 // TaskRunStatus represents the outcome of a task run.
 type TaskRunStatus string
 
@@ -220,6 +421,8 @@ type ChatStore interface {
 
 // TaskStore handles group-scoped scheduled task operations.
 type TaskStore interface {
+	// CreateTask persists a task and assigns NextRun when the caller left it
+	// unset, so a newly created task becomes due without further setup.
 	CreateTask(ctx context.Context, task *ScheduledTask) error
 	GetTask(ctx context.Context, id, groupFolder string) (*ScheduledTask, error)
 	ListTasksByGroup(ctx context.Context, groupFolder string) ([]ScheduledTask, error)
@@ -288,7 +491,7 @@ func ContainerConfigJSON(cc *ContainerConfig) ([]byte, error) {
 	return json.Marshal(cc)
 }
 
-// ParseContainerConfig parses JSON into ContainerConfig.
+// ParseContainerConfig parses JSON into ContainerConfig and validates it.
 func ParseContainerConfig(data []byte) (*ContainerConfig, error) {
 	if len(data) == 0 {
 		return nil, nil
@@ -296,6 +499,10 @@ func ParseContainerConfig(data []byte) (*ContainerConfig, error) {
 
 	var cc ContainerConfig
 	if err := json.Unmarshal(data, &cc); err != nil {
+		return nil, err
+	}
+
+	if err := cc.Validate(); err != nil {
 		return nil, err
 	}
 

@@ -296,23 +296,54 @@ func (s *MySQLStore) ListGroups(ctx context.Context) ([]Group, error) {
 	return groups, rows.Err()
 }
 
+// UpsertGroup inserts or updates a group by JID.
+//
+// `groups` carries two unique keys: `jid` (primary) and `folder` (UNIQUE). INSERT
+// ... ON DUPLICATE KEY UPDATE fires on a violation of either, so a folder that
+// already belongs to a different JID used to rewrite THAT group's row (name,
+// trigger pattern, is_main, container config) while never inserting the
+// requested JID — a silent cross-group takeover: the response looked successful
+// but the caller's group did not exist and the incumbent group was mutated.
+// The clash is rejected up front, and the UPDATE arms are additionally guarded
+// by the JID so a concurrent writer can never rewrite a row it does not own.
 func (s *MySQLStore) UpsertGroup(ctx context.Context, g *Group) error {
 	ccJSON, err := ContainerConfigJSON(g.ContainerConfig)
 	if err != nil {
 		return fmt.Errorf("marshal container config: %w", err)
 	}
 
+	// added_at is TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, but the column is
+	// bound explicitly below, so an unset Go timestamp is sent as year 1 — outside
+	// the TIMESTAMP range, which MySQL 8 rejects in its default strict mode
+	// (error 1292) instead of applying the default. Callers that do not track
+	// added_at (RegisterGroup) therefore had their insert fail outright.
+	addedAt := g.AddedAt
+	if addedAt.IsZero() {
+		addedAt = time.Now().UTC()
+	}
+
+	if g.Folder != "" {
+		owner, err := s.GetGroupByFolder(ctx, g.Folder)
+		if err != nil {
+			return fmt.Errorf("upsert group: look up folder %q: %w", g.Folder, err)
+		}
+
+		if owner != nil && owner.JID != g.JID {
+			return fmt.Errorf("upsert group: folder %q is already registered to group %q", g.Folder, owner.JID)
+		}
+	}
+
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO `+"`groups`"+` (jid, name, folder, trigger_pattern, is_main, requires_trigger, container_config, added_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON DUPLICATE KEY UPDATE
-		   name             = VALUES(name),
-		   folder           = VALUES(folder),
-		   trigger_pattern  = VALUES(trigger_pattern),
-		   is_main          = VALUES(is_main),
-		   requires_trigger = VALUES(requires_trigger),
-		   container_config = VALUES(container_config)`,
-		g.JID, g.Name, g.Folder, g.TriggerPattern, g.IsMain, g.RequiresTrigger, ccJSON, g.AddedAt,
+		   name             = IF(jid = VALUES(jid), VALUES(name), name),
+		   folder           = IF(jid = VALUES(jid), VALUES(folder), folder),
+		   trigger_pattern  = IF(jid = VALUES(jid), VALUES(trigger_pattern), trigger_pattern),
+		   is_main          = IF(jid = VALUES(jid), VALUES(is_main), is_main),
+		   requires_trigger = IF(jid = VALUES(jid), VALUES(requires_trigger), requires_trigger),
+		   container_config = IF(jid = VALUES(jid), VALUES(container_config), container_config)`,
+		g.JID, g.Name, g.Folder, g.TriggerPattern, g.IsMain, g.RequiresTrigger, ccJSON, addedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert group: %w", err)
@@ -436,6 +467,11 @@ func (s *MySQLStore) DeleteMessage(ctx context.Context, id, chatJID string) erro
 	return nil
 }
 
+// GetNewMessages returns unread messages for the given chats, oldest first.
+//
+// The inner query MUST order ascending: the caller advances its cursor to the
+// newest returned timestamp, so a newest-first LIMIT window would drop the
+// oldest `total-limit` messages permanently (they are never fetched again).
 func (s *MySQLStore) GetNewMessages(ctx context.Context, jids []string, since time.Time, limit int) ([]Message, error) {
 	if len(jids) == 0 {
 		return nil, nil
@@ -460,7 +496,7 @@ func (s *MySQLStore) GetNewMessages(ctx context.Context, jids []string, since ti
 			WHERE timestamp > ? AND chat_jid IN (%s)
 			  AND is_bot_message = 0
 			  AND content != '' AND content IS NOT NULL
-			ORDER BY timestamp DESC
+			ORDER BY timestamp ASC
 			LIMIT ?
 		) sub ORDER BY timestamp`,
 		strings.Join(placeholders, ","),
@@ -475,6 +511,11 @@ func (s *MySQLStore) GetNewMessages(ctx context.Context, jids []string, since ti
 	return scanMessages(rows)
 }
 
+// GetMessagesSince returns the pending messages for one chat, oldest first.
+//
+// Same rule as GetNewMessages: the caller moves its cursor to the newest
+// returned timestamp after handing the batch to an agent, so selecting the
+// newest rows inside the LIMIT window silently skips everything older.
 func (s *MySQLStore) GetMessagesSince(ctx context.Context, chatJID string, since time.Time, limit int) ([]Message, error) {
 	query := `
 		SELECT * FROM (
@@ -483,7 +524,7 @@ func (s *MySQLStore) GetMessagesSince(ctx context.Context, chatJID string, since
 			WHERE chat_jid = ? AND timestamp > ?
 			  AND is_bot_message = 0
 			  AND content != '' AND content IS NOT NULL
-			ORDER BY timestamp DESC
+			ORDER BY timestamp ASC
 			LIMIT ?
 		) sub ORDER BY timestamp`
 
@@ -575,6 +616,30 @@ func (s *MySQLStore) ListChats(ctx context.Context) ([]Chat, error) {
 // ---------------------------------------------------------------------------.
 
 func (s *MySQLStore) CreateTask(ctx context.Context, task *ScheduledTask) error {
+	// Every persisted task must carry a next_run: GetDueTasks only selects rows
+	// where next_run is set and due, so a NULL next_run silently parks the task
+	// forever (it is listed, updatable, and never executed).
+	if err := task.EnsureNextRun(time.Now().UTC()); err != nil {
+		return fmt.Errorf("create task: %w", err)
+	}
+
+	// context_mode, status and created_at are bound explicitly below, so a zero
+	// value reaches MySQL as '' / year 1 and is rejected in strict mode (ENUM
+	// 1265, datetime 1292) instead of falling back to the column default. A task
+	// created without a context_mode (the proto field is optional) failed with an
+	// opaque Internal error.
+	if task.ContextMode == "" {
+		task.ContextMode = ContextIsolated
+	}
+
+	if task.Status == "" {
+		task.Status = TaskActive
+	}
+
+	if task.CreatedAt.IsZero() {
+		task.CreatedAt = time.Now().UTC()
+	}
+
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO scheduled_tasks (id, group_folder, chat_jid, prompt, schedule_type, schedule_value, context_mode, next_run, status, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,

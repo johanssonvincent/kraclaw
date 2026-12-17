@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/kelseyhightower/envconfig"
+
+	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
 )
 
 // Config holds all application configuration.
@@ -59,6 +61,12 @@ type K8sConfig struct {
 	SandboxStartupTimeout time.Duration `envconfig:"SANDBOX_STARTUP_TIMEOUT" default:"5m"`
 	SandboxProxyURL       string        `envconfig:"SANDBOX_PROXY_URL" default:"http://kraclaw-credproxy:3001"`
 	FastStartEnabled      bool          `envconfig:"K8S_FAST_START_ENABLED" default:"true"`
+
+	// AllowedMountRoots is the allowlist of host paths a group's container
+	// config may bind-mount into its sandbox pod. Comma-separated. Empty denies
+	// every additional hostPath mount, because a host path is a node-level
+	// capability that must be granted deliberately.
+	AllowedMountRoots []string `envconfig:"SANDBOX_ALLOWED_MOUNT_ROOTS"`
 }
 
 type ProxyConfig struct {
@@ -75,6 +83,14 @@ type ProxyConfig struct {
 
 	// Encryption key for credential store (hex-encoded 32 bytes)
 	CredentialEncryptionKey string `envconfig:"CREDENTIAL_ENCRYPTION_KEY"`
+
+	// GroupTokenSecret authenticates the tenant selected by X-Kraclaw-Group.
+	// When set (at least credproxy.MinGroupTokenSecretLen characters), the proxy
+	// only serves a group's credential to a caller that also presents the
+	// group's derived capability token. Empty disables the check and leaves the
+	// proxy open to tenant impersonation from any pod that can reach it, so it
+	// is required for multi-tenant deployments.
+	GroupTokenSecret string `envconfig:"CREDPROXY_GROUP_TOKEN_SECRET"`
 }
 
 // OAuthConfig holds OAuth-related configuration for interactive auth flows
@@ -161,6 +177,23 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("MAX_CONCURRENT must be positive, got %d", c.Queue.MaxConcurrent)
 	}
 
+	// The three settings below are read at message-delivery time, where a bad
+	// value does not fail loudly: it silently stops the pipeline. Reject them
+	// here so a typo surfaces at startup with the variable's name instead of as
+	// "the bot stopped answering".
+	if c.Queue.RateLimitTokensPerSec <= 0 {
+		return fmt.Errorf("RATE_LIMIT_TOKENS_PER_SEC must be positive, got %d (the token bucket starts at capacity, so a non-positive value drops every inbound message)", c.Queue.RateLimitTokensPerSec)
+	}
+
+	if c.Queue.MessageLimit <= 0 {
+		return fmt.Errorf("MESSAGE_LIMIT must be positive, got %d (a poll selects LIMIT %d rows, so no message is ever delivered)", c.Queue.MessageLimit, c.Queue.MessageLimit)
+	}
+
+	// 0 is meaningful: the size check is skipped when the bound is zero.
+	if c.Queue.MaxMessageSizeBytes < 0 {
+		return fmt.Errorf("MAX_MESSAGE_SIZE_BYTES must not be negative, got %d (set 0 to disable the size check)", c.Queue.MaxMessageSizeBytes)
+	}
+
 	if c.K8s.AgentImageAnthropic == "" && c.K8s.AgentImageOpenAI == "" {
 		return fmt.Errorf("at least one agent image must be set (AGENT_IMAGE_ANTHROPIC or AGENT_IMAGE_OPENAI)")
 	}
@@ -181,6 +214,10 @@ func (c *Config) Validate() error {
 		if _, err := hex.DecodeString(c.Proxy.CredentialEncryptionKey); err != nil {
 			return fmt.Errorf("CREDENTIAL_ENCRYPTION_KEY must be valid hex: %w", err)
 		}
+	}
+
+	if c.Proxy.GroupTokenSecret != "" && len(c.Proxy.GroupTokenSecret) < grouptoken.MinSecretLen {
+		return fmt.Errorf("CREDPROXY_GROUP_TOKEN_SECRET must be at least %d characters, got %d", grouptoken.MinSecretLen, len(c.Proxy.GroupTokenSecret))
 	}
 
 	return nil

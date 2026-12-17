@@ -53,6 +53,14 @@ func New(s store.TaskStore, executor TaskExecutor, pollInterval time.Duration) (
 		return nil, fmt.Errorf("scheduler: executor is required")
 	}
 
+	// Start feeds this value straight into time.NewTicker, which panics on a
+	// non-positive duration. The scheduler runs in its own goroutine with no
+	// recover, so a SCHEDULER_POLL_INTERVAL typo (e.g. "0") killed the whole
+	// process instead of failing startup like the two checks above.
+	if pollInterval <= 0 {
+		return nil, fmt.Errorf("scheduler: poll interval must be positive, got %s", pollInterval)
+	}
+
 	return &Scheduler{
 		store:        s,
 		executor:     executor,
@@ -208,6 +216,15 @@ func (s *Scheduler) runTask(ctx context.Context, task store.ScheduledTask) {
 		task.Status = store.TaskActive
 	}
 
+	// task was read before the executor ran, and UpdateTask writes the whole
+	// row: a pause applied while the run was in flight would be reverted to
+	// "active" here and the task would keep firing. Re-read and let a pause win.
+	if current, getErr := s.store.GetTask(ctx, task.ID, task.GroupFolder); getErr != nil {
+		s.log.Warn("failed to re-read task before outcome write", "task_id", task.ID, "error", getErr)
+	} else if current != nil && current.Status == store.TaskPaused && task.Status != store.TaskCompleted {
+		task.Status = store.TaskPaused
+	}
+
 	if updateErr := s.store.UpdateTask(ctx, &task); updateErr != nil {
 		s.log.Error("failed to record task outcome", "task_id", task.ID, "error", updateErr)
 	}
@@ -250,9 +267,16 @@ func (s *Scheduler) computeNextRun(task *store.ScheduledTask) (*time.Time, error
 			lastScheduled = *task.LastRun
 		}
 
+		// Jump over missed intervals in one step. Stepping one interval at a
+		// time made this loop unbounded: any small interval combined with real
+		// history (1ns x 1h is 3.6e12 iterations) wedged the scheduler
+		// goroutine, which serves every task in the process.
 		next := lastScheduled
-		for !next.After(now) {
-			next = next.Add(d)
+		if !next.After(now) {
+			next = lastScheduled.Add(now.Sub(lastScheduled) / d * d)
+			if !next.After(now) {
+				next = next.Add(d)
+			}
 		}
 
 		return &next, nil

@@ -41,7 +41,7 @@ func TestWatchSandboxes_ListBeforeWatch(t *testing.T) {
 		WithObjects(existing).
 		Build()
 
-	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true)
+	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestWatchSandboxes_ChannelClosesOnCtxCancel(t *testing.T) {
 		WithStatusSubresource(&agentsandboxv1alpha1.Sandbox{}).
 		Build()
 
-	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true)
+	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestWatchSandboxes(t *testing.T) {
 		WithStatusSubresource(&agentsandboxv1alpha1.Sandbox{}).
 		Build()
 
-	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true)
+	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestWatchMapping_Lifecycle(t *testing.T) {
 		WithStatusSubresource(&agentsandboxv1alpha1.Sandbox{}).
 		Build()
 
-	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true)
+	ctrl, err := New(fake.NewClientset(), ctrlClient, nil, "test-ns", nil, "nats://localhost:4222", "http://localhost:3001", "", true, "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -287,8 +287,15 @@ func TestWatchMapping_Lifecycle(t *testing.T) {
 		{
 			Type:               string(agentsandboxv1alpha1.SandboxConditionReady),
 			Status:             metav1.ConditionFalse,
-			Reason:             "Succeeded",
-			Message:            "sandbox succeeded",
+			Reason:             "DependenciesNotReady",
+			Message:            "Pod exists with phase: Succeeded",
+			LastTransitionTime: metav1.Now(),
+		},
+		{
+			Type:               string(agentsandboxv1alpha1.SandboxConditionFinished),
+			Status:             metav1.ConditionTrue,
+			Reason:             agentsandboxv1alpha1.SandboxReasonPodSucceeded,
+			Message:            "Pod completed successfully",
 			LastTransitionTime: metav1.Now(),
 		},
 	}
@@ -310,8 +317,15 @@ func TestWatchMapping_Lifecycle(t *testing.T) {
 		{
 			Type:               string(agentsandboxv1alpha1.SandboxConditionReady),
 			Status:             metav1.ConditionFalse,
-			Reason:             "Failed",
-			Message:            "sandbox failed",
+			Reason:             "DependenciesNotReady",
+			Message:            "Pod exists with phase: Failed",
+			LastTransitionTime: metav1.Now(),
+		},
+		{
+			Type:               string(agentsandboxv1alpha1.SandboxConditionFinished),
+			Status:             metav1.ConditionTrue,
+			Reason:             agentsandboxv1alpha1.SandboxReasonPodFailed,
+			Message:            "Pod failed",
 			LastTransitionTime: metav1.Now(),
 		},
 	}
