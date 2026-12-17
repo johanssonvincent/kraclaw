@@ -9,6 +9,7 @@ import (
 
 	"github.com/johanssonvincent/kraclaw/internal/approval"
 	"github.com/johanssonvincent/kraclaw/internal/credproxy/grouptoken"
+	"github.com/johanssonvincent/kraclaw/internal/routing"
 )
 
 // Config holds all application configuration.
@@ -98,6 +99,11 @@ type ProxyConfig struct {
 	// proxy open to tenant impersonation from any pod that can reach it, so it
 	// is required for multi-tenant deployments.
 	GroupTokenSecret string `envconfig:"CREDPROXY_GROUP_TOKEN_SECRET"`
+
+	// Routing selects and fails over providers for proxied requests
+	// (ROUTING_STRATEGY etc.). An empty strategy disables routing and the
+	// proxy honours the requested provider exactly as before.
+	Routing routing.Config `envconfig:"ROUTING"`
 }
 
 // OAuthConfig holds OAuth-related configuration for interactive auth flows
