@@ -66,6 +66,84 @@ func TestContainerConfig_RejectsUnsafeMountPaths(t *testing.T) {
 	}
 }
 
+// The reserved-path rejection is a write-path check, not part of the shared
+// Validate: a legacy row stored before the check existed must still load, so
+// one bad row cannot fail ListGroups and stop the control plane.
+func TestValidateReservedMountPaths(t *testing.T) {
+	tests := []struct {
+		name    string
+		json    string
+		wantErr string
+	}{
+		{
+			name:    "collides with the group workspace mount",
+			json:    `{"additionalMounts":[{"hostPath":"/data/assets","containerPath":"/workspace"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
+		{
+			name:    "collides with the global config mount",
+			json:    `{"additionalMounts":[{"hostPath":"/data/assets","containerPath":"/config"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
+		{
+			name:    "collides with the session mount",
+			json:    `{"additionalMounts":[{"hostPath":"/data/assets","containerPath":"/home/nonroot/.claude"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
+		{
+			name:    "host path defaulting to a reserved container path",
+			json:    `{"additionalMounts":[{"hostPath":"/workspace"}]}`,
+			wantErr: "already mounted by the sandbox",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc, err := ParseContainerConfig([]byte(tt.json))
+			if err != nil {
+				t.Fatalf("ParseContainerConfig(%s) error = %v, want it to load", tt.json, err)
+			}
+
+			err = ValidateReservedMountPaths(cc)
+			if err == nil {
+				t.Fatalf("ValidateReservedMountPaths(%s) = nil error, want %q", tt.json, tt.wantErr)
+			}
+
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("ValidateReservedMountPaths(%s) error = %q, want it to contain %q", tt.json, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateReservedMountPaths_AcceptsNestedAndNil(t *testing.T) {
+	cc, err := ParseContainerConfig([]byte(`{"additionalMounts":[{"hostPath":"/data/assets","containerPath":"/workspace/assets"}]}`))
+	if err != nil {
+		t.Fatalf("ParseContainerConfig() error = %v", err)
+	}
+
+	if err := ValidateReservedMountPaths(cc); err != nil {
+		t.Errorf("ValidateReservedMountPaths() nested path error = %v, want nil", err)
+	}
+
+	if err := ValidateReservedMountPaths(nil); err != nil {
+		t.Errorf("ValidateReservedMountPaths(nil) error = %v, want nil", err)
+	}
+}
+
+// The exact legacy-row reproduction from review: a stored config with a
+// reserved container path loads cleanly, so ListGroups does not abort.
+func TestParseContainerConfig_LegacyReservedMountLoads(t *testing.T) {
+	cc, err := ParseContainerConfig([]byte(`{"additionalMounts":[{"hostPath":"/data/shared","containerPath":"/workspace"}]}`))
+	if err != nil {
+		t.Fatalf("ParseContainerConfig() error = %v, want nil for a legacy row", err)
+	}
+
+	if len(cc.AdditionalMounts) != 1 {
+		t.Fatalf("AdditionalMounts = %+v, want 1 mount", cc.AdditionalMounts)
+	}
+}
+
 func TestContainerConfig_AcceptsCleanAbsoluteMounts(t *testing.T) {
 	cc, err := ParseContainerConfig([]byte(`{"additionalMounts":[{"hostPath":"/data/keys","containerPath":"/app/keys","readonly":true}]}`))
 	if err != nil {

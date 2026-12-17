@@ -289,6 +289,10 @@ func (s *groupService) RegisterGroup(ctx context.Context, req *kraclawv1.Registe
 			return nil, status.Errorf(codes.InvalidArgument, "invalid container config: %v", err)
 		}
 
+		if err := store.ValidateReservedMountPaths(cc); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid container config: %v", err)
+		}
+
 		group.ContainerConfig = cc
 	}
 
