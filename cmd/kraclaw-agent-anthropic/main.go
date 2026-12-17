@@ -17,6 +17,7 @@ import (
 	"github.com/johanssonvincent/kraclaw/internal/mcp"
 	"github.com/johanssonvincent/kraclaw/internal/skills"
 	"github.com/johanssonvincent/kraclaw/internal/store"
+	"github.com/johanssonvincent/kraclaw/internal/tools"
 	"github.com/johanssonvincent/kraclaw/pkg/agent"
 )
 
@@ -260,9 +261,23 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 	// Build system prompt with MCP tools info if available.
 	mcpToolsPrompt := formatMCPToolsAsPrompt(mcpClient.tools)
 
+	// Initialize web search client.
+	searchClient := initSearchClient()
+	if searchClient != nil {
+		log.Info("web search enabled", "provider", searchClient.Provider())
+	}
+
 	systemPrompt := "You are an AI assistant running in a Kraclaw sandbox."
+	if mcpToolsPrompt != "" || searchClient != nil {
+		systemPrompt += "\n\nWhen you need to use a tool, respond ONLY with a tool call line and nothing else. Use this exact format:\nTOOL_CALL:<tool_name>:<json_args>\n\nExample: TOOL_CALL:get_weather:{\"city\": \"London\"}\n\nDo not include any other text before or after the tool call.\n\n"
+	}
+
 	if mcpToolsPrompt != "" {
-		systemPrompt += "\n\nWhen you need to use a tool, respond ONLY with a tool call line and nothing else. Use this exact format:\nTOOL_CALL:<tool_name>:<json_args>\n\nExample: TOOL_CALL:get_weather:{\"city\": \"London\"}\n\nDo not include any other text before or after the tool call.\n\n" + mcpToolsPrompt
+		systemPrompt += mcpToolsPrompt
+	}
+
+	if searchClient != nil {
+		systemPrompt += "## Available Tools\n\n" + tools.FormatToolPrompt()
 	}
 
 	// Load context files from the workspace and append them to the prompt.
@@ -395,8 +410,26 @@ func runAnthropic(ctx context.Context, ipc *agent.IPCClient, log *slog.Logger) e
 				continue
 			}
 
-			// Check for MCP tool call.
+			// Check for tool call: built-in tools first, then MCP.
 			if toolCall, ok := extractToolCall(fullResponse); ok {
+				if resultText, handled := handleToolCall(ctx, toolCall, searchClient, log); handled {
+					if sendErr := ipc.SendOutput(ctx, &agent.OutboundMessage{
+						Type: "message",
+						Text: resultText,
+					}); sendErr != nil {
+						log.Error("failed to send tool result", "error", sendErr)
+
+						continue
+					}
+
+					// Append tool interaction to history.
+					history = append(history, anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
+					history = append(history, anthropic.NewAssistantMessage(anthropic.NewTextBlock(fullResponse)))
+					history = append(history, anthropic.NewUserMessage(anthropic.NewTextBlock("Tool result: "+resultText)))
+
+					continue
+				}
+
 				log.Info("calling mcp tool", "name", toolCall.Name, "args", toolCall.Args)
 
 				result, err := mcpClient.CallTool(ctx, toolCall.Name, toolCall.Args)
@@ -536,6 +569,65 @@ func parseToolCall(text string) (*toolCall, error) {
 	}
 
 	return &toolCall{Name: name, Args: args}, nil
+}
+
+// initSearchClient creates a search client from environment variables.
+func initSearchClient() *tools.SearchClient {
+	provider := strings.ToLower(os.Getenv("KRACLAW_SEARCH_PROVIDER"))
+	apiKey := os.Getenv("KRACLAW_SEARCH_API_KEY")
+
+	if apiKey == "" {
+		return nil
+	}
+
+	if provider == "" {
+		provider = "tavily" // Default to Tavily.
+	}
+
+	engineID := os.Getenv("KRACLAW_SEARCH_ENGINE_ID") // For Google Custom Search.
+
+	return tools.NewSearchClient(tools.Provider(provider), apiKey, engineID)
+}
+
+// handleToolCall processes a built-in tool call and returns the result text
+// and whether it was handled. Unhandled names fall through to MCP.
+func handleToolCall(ctx context.Context, tc *toolCall, searchClient *tools.SearchClient, log *slog.Logger) (string, bool) {
+	switch tc.Name {
+	case "web_search":
+		return handleWebSearch(ctx, tc, searchClient, log)
+	default:
+		return "", false
+	}
+}
+
+// handleWebSearch processes a web_search tool call.
+func handleWebSearch(ctx context.Context, tc *toolCall, searchClient *tools.SearchClient, log *slog.Logger) (string, bool) {
+	if searchClient == nil {
+		return "Web search is not configured.", true
+	}
+
+	argsJSON, err := json.Marshal(tc.Args)
+	if err != nil {
+		return fmt.Sprintf("Invalid search parameters: %v", err), true
+	}
+
+	var params tools.SearchParams
+	if err := json.Unmarshal(argsJSON, &params); err != nil {
+		return fmt.Sprintf("Invalid search parameters: %v", err), true
+	}
+
+	if params.Query == "" {
+		return "Search query is required.", true
+	}
+
+	log.Info("web search", "query", params.Query, "max_results", params.MaxResults)
+
+	results, err := searchClient.Search(ctx, params)
+	if err != nil {
+		return fmt.Sprintf("Search failed: %v", err), true
+	}
+
+	return tools.FormatAsPrompt(results), true
 }
 
 func formatToolResult(result *mcp.ToolResult) string {
