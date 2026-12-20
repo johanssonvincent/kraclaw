@@ -95,18 +95,8 @@ func (s *Server) Start(ctx context.Context) error {
 
 	s.listener = listener
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", s.handleRoot)
-	mux.HandleFunc("/health", s.handleHealth)
-	mux.HandleFunc("/sessions", s.handleSessions)
-	mux.HandleFunc("/files/read", s.handleFilesRead)
-	mux.HandleFunc("/files/write", s.handleFilesWrite)
-	mux.HandleFunc("/files/list", s.handleFilesList)
-	mux.HandleFunc("/files/search", s.handleFilesSearch)
-	mux.HandleFunc("/terminal", s.handleTerminal)
-
 	s.httpSrv = &http.Server{
-		Handler:           s.authMiddleware(s.corsMiddleware(mux)),
+		Handler:           s.handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -127,6 +117,30 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// routes registers the HTTP handlers.
+func (s *Server) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", s.handleRoot)
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/sessions", s.handleSessions)
+	mux.HandleFunc("/files/read", s.handleFilesRead)
+	mux.HandleFunc("/files/write", s.handleFilesWrite)
+	mux.HandleFunc("/files/list", s.handleFilesList)
+	mux.HandleFunc("/files/search", s.handleFilesSearch)
+	mux.HandleFunc("/terminal", s.handleTerminal)
+
+	return mux
+}
+
+// handler builds the request chain. CORS wraps auth, not the other way
+// round: a browser preflight (OPTIONS) never carries an Authorization
+// header, so an auth-first chain answers it 401 and the browser aborts the
+// real request. Wrapping CORS outside also puts the CORS response headers
+// on a 401, so a cross-origin caller can read the error.
+func (s *Server) handler() http.Handler {
+	return s.corsMiddleware(s.authMiddleware(s.routes()))
 }
 
 func (s *Server) Stop(ctx context.Context) error {
