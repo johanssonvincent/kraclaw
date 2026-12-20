@@ -729,8 +729,12 @@ func searchFiles(path string, pattern string, limit int) ([]string, error) {
 	return results, nil
 }
 
+// filepathWalk walks root recursively. It uses Lstat, not Stat: Stat
+// resolves symlinks, so a symlink to a directory inside the workspace
+// would be traversed and its target (outside the workspace) enumerated.
+// Symlinks are reported as entries but never descended into.
 func filepathWalk(root string, fn func(path string, info os.FileInfo, err error) error) error {
-	info, err := os.Stat(root)
+	info, err := os.Lstat(root)
 	if err != nil {
 		return fn(root, nil, err)
 	}

@@ -596,3 +596,48 @@ func TestWriteFile_NoSeparator(t *testing.T) {
 		t.Errorf("content = %q", data)
 	}
 }
+
+func TestSearchFiles_DoesNotFollowSymlinkedDirectories(t *testing.T) {
+	dir := t.TempDir()
+	workspace := filepath.Join(dir, "ws")
+	outside := filepath.Join(dir, "outside")
+
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(workspace, "visible.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write workspace file: %v", err)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(workspace, "link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	results, err := searchFiles(workspace, "secret", 50)
+	if err != nil {
+		t.Fatalf("searchFiles() error = %v", err)
+	}
+
+	if len(results) != 0 {
+		t.Errorf("searchFiles() followed a symlink out of the workspace: %v", results)
+	}
+
+	// In-workspace matches are still returned.
+	results, err = searchFiles(workspace, "visible", 50)
+	if err != nil {
+		t.Fatalf("searchFiles() error = %v", err)
+	}
+
+	if len(results) != 1 || !strings.HasSuffix(results[0], "visible.txt") {
+		t.Errorf("searchFiles() = %v, want the one in-workspace match", results)
+	}
+}
