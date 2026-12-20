@@ -343,6 +343,12 @@ func (s *Server) handleFilesWrite(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.EnableFileOperations {
+		http.Error(w, "File operations disabled", http.StatusForbidden)
+
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 
@@ -388,6 +394,12 @@ func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleFilesSearch(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.EnableFileOperations {
+		http.Error(w, "File operations disabled", http.StatusForbidden)
+
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 

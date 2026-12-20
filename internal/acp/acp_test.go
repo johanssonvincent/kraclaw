@@ -142,7 +142,7 @@ func TestHandleFilesWrite(t *testing.T) {
 }
 
 func TestHandleFilesList(t *testing.T) {
-	s, err := New(Config{WorkspacePath: "/tmp"}, nil, nil)
+	s, err := New(Config{EnableFileOperations: true, WorkspacePath: "/tmp"}, nil, nil)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -157,7 +157,7 @@ func TestHandleFilesList(t *testing.T) {
 }
 
 func TestHandleFilesSearch(t *testing.T) {
-	s, err := New(Config{WorkspacePath: "/tmp"}, nil, nil)
+	s, err := New(Config{EnableFileOperations: true, WorkspacePath: "/tmp"}, nil, nil)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -284,7 +284,7 @@ func TestHandleFilesWrite_MissingContent(t *testing.T) {
 }
 
 func TestHandleFilesList_BadJSON(t *testing.T) {
-	s, err := New(Config{}, nil, nil)
+	s, err := New(Config{EnableFileOperations: true}, nil, nil)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -297,7 +297,7 @@ func TestHandleFilesList_BadJSON(t *testing.T) {
 }
 
 func TestHandleFilesList_MissingPath(t *testing.T) {
-	s, err := New(Config{}, nil, nil)
+	s, err := New(Config{EnableFileOperations: true}, nil, nil)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -312,7 +312,7 @@ func TestHandleFilesList_MissingPath(t *testing.T) {
 }
 
 func TestHandleFilesSearch_BadJSON(t *testing.T) {
-	s, err := New(Config{}, nil, nil)
+	s, err := New(Config{EnableFileOperations: true}, nil, nil)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -325,7 +325,7 @@ func TestHandleFilesSearch_BadJSON(t *testing.T) {
 }
 
 func TestHandleFilesSearch_MissingPath(t *testing.T) {
-	s, err := New(Config{WorkspacePath: "."}, nil, nil)
+	s, err := New(Config{EnableFileOperations: true, WorkspacePath: "."}, nil, nil)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -594,5 +594,36 @@ func TestWriteFile_NoSeparator(t *testing.T) {
 
 	if string(data) != "content" {
 		t.Errorf("content = %q", data)
+	}
+}
+
+func TestFileEndpoints_DisabledWhenFileOperationsOff(t *testing.T) {
+	s, err := New(Config{EnableFileOperations: false, WorkspacePath: t.TempDir()}, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		path    string
+		body    string
+	}{
+		{"read", s.handleFilesRead, "/files/read", `{"path":"file.txt"}`},
+		{"write", s.handleFilesWrite, "/files/write", `{"path":"file.txt","content":"x"}`},
+		{"list", s.handleFilesList, "/files/list", `{"path":"."}`},
+		{"search", s.handleFilesSearch, "/files/search", `{"pattern":"x","path":"."}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			tc.handler(w, r)
+
+			if w.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want %d (ACP_FILE_OPS=false must gate the endpoint)", w.Code, http.StatusForbidden)
+			}
+		})
 	}
 }
