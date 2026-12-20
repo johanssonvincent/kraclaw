@@ -147,7 +147,7 @@ func (m *Manager) LoadAll(ctx context.Context) error {
 		}
 	}
 
-	m.log.Info("plugins loaded", "count", len(m.plugins))
+	m.log.Info("plugins loaded", "count", len(m.List()))
 
 	return nil
 }
@@ -292,20 +292,32 @@ func (m *Manager) List() []*Plugin {
 
 // CallTool calls a tool by name.
 func (m *Manager) CallTool(ctx context.Context, name string, args map[string]any) (*ToolResult, error) {
+	// Enabled is read under the lock: Enable/Disable write it under mu, so
+	// reading it after the RLock is released races with them.
 	m.mu.RLock()
 	pt, ok := m.tools[name]
+
+	var enabled bool
+
+	pluginName := ""
+
+	if ok {
+		enabled = pt.Plugin.Enabled
+		pluginName = pt.Plugin.Manifest.Name
+	}
+
 	m.mu.RUnlock()
 
 	if !ok {
 		return nil, fmt.Errorf("tool not found: %s", name)
 	}
 
-	if !pt.Plugin.Enabled {
-		return nil, fmt.Errorf("plugin %q is disabled", pt.Plugin.Manifest.Name)
+	if !enabled {
+		return nil, fmt.Errorf("plugin %q is disabled", pluginName)
 	}
 
 	if pt.Func == nil {
-		return nil, fmt.Errorf("tool %q has no loaded implementation (manifest-only plugin %q)", name, pt.Plugin.Manifest.Name)
+		return nil, fmt.Errorf("tool %q has no loaded implementation (manifest-only plugin %q)", name, pluginName)
 	}
 
 	return pt.Func(ctx, args)
@@ -313,9 +325,17 @@ func (m *Manager) CallTool(ctx context.Context, name string, args map[string]any
 
 // RunHook runs all hooks for a given hook name.
 func (m *Manager) RunHook(ctx context.Context, name string, data any) (any, error) {
+	// Snapshot the enabled hooks while holding the lock: reading
+	// hook.Plugin.Enabled afterwards would race with Enable/Disable.
 	m.mu.RLock()
-	hooks := make([]*PluginHook, len(m.hooks[name]))
-	copy(hooks, m.hooks[name])
+	hooks := make([]*PluginHook, 0, len(m.hooks[name]))
+
+	for _, h := range m.hooks[name] {
+		if h.Plugin.Enabled && h.Func != nil {
+			hooks = append(hooks, h)
+		}
+	}
+
 	m.mu.RUnlock()
 
 	if len(hooks) == 0 {
@@ -330,14 +350,6 @@ func (m *Manager) RunHook(ctx context.Context, name string, data any) (any, erro
 	result := data
 
 	for _, hook := range hooks {
-		if !hook.Plugin.Enabled {
-			continue
-		}
-
-		if hook.Func == nil {
-			continue
-		}
-
 		var err error
 
 		result, err = hook.Func(ctx, result)
@@ -354,18 +366,28 @@ func (m *Manager) RunHook(ctx context.Context, name string, data any) (any, erro
 func (m *Manager) RunCommand(ctx context.Context, name string, args []string) (string, error) {
 	m.mu.RLock()
 	pc, ok := m.commands[name]
+
+	var enabled bool
+
+	pluginName := ""
+
+	if ok {
+		enabled = pc.Plugin.Enabled
+		pluginName = pc.Plugin.Manifest.Name
+	}
+
 	m.mu.RUnlock()
 
 	if !ok {
 		return "", fmt.Errorf("command not found: %s", name)
 	}
 
-	if !pc.Plugin.Enabled {
-		return "", fmt.Errorf("plugin %q is disabled", pc.Plugin.Manifest.Name)
+	if !enabled {
+		return "", fmt.Errorf("plugin %q is disabled", pluginName)
 	}
 
 	if pc.Func == nil {
-		return "", fmt.Errorf("command %q has no loaded implementation (manifest-only plugin %q)", name, pc.Plugin.Manifest.Name)
+		return "", fmt.Errorf("command %q has no loaded implementation (manifest-only plugin %q)", name, pluginName)
 	}
 
 	return pc.Func(ctx, args)

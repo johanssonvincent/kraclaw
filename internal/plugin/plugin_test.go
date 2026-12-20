@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -294,4 +295,48 @@ func TestLoadPlugin_ManifestRegistry(t *testing.T) {
 	if out != "data" {
 		t.Errorf("RunHook() = %v, want data unchanged", out)
 	}
+}
+
+func TestDispatch_EnabledReadIsRaceFree(t *testing.T) {
+	m := New(Config{})
+
+	p := &Plugin{Manifest: Manifest{Name: "p"}, Enabled: true}
+	m.plugins["p"] = p
+	m.tools["t"] = &PluginTool{Plugin: p, Func: func(context.Context, map[string]any) (*ToolResult, error) {
+		return &ToolResult{Text: "ok"}, nil
+	}}
+	m.commands["c"] = &PluginCommand{Plugin: p, Func: func(context.Context, []string) (string, error) {
+		return "ok", nil
+	}}
+	m.hooks["h"] = []*PluginHook{{Plugin: p, Func: func(_ context.Context, data any) (any, error) {
+		return data, nil
+	}}}
+
+	var wg sync.WaitGroup
+
+	stop := make(chan struct{})
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = m.Enable(context.Background(), "p")
+				_ = m.Disable(context.Background(), "p")
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		_, _ = m.CallTool(context.Background(), "t", nil) //nolint:errcheck // raced against Enable/Disable
+		_, _ = m.RunCommand(context.Background(), "c", nil)
+		_, _ = m.RunHook(context.Background(), "h", nil)
+	}
+
+	close(stop)
+	wg.Wait()
 }
