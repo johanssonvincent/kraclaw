@@ -596,3 +596,70 @@ func TestWriteFile_NoSeparator(t *testing.T) {
 		t.Errorf("content = %q", data)
 	}
 }
+
+func TestHandler_PreflightPassesWithoutBearerToken(t *testing.T) {
+	s, err := New(Config{AuthToken: "token", AllowedOrigins: "https://app.example"}, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	handler := s.handler()
+
+	// A browser preflight carries no Authorization header. If auth runs
+	// first it answers 401 and the browser aborts the real request.
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodOptions, "/sessions", nil)
+	r.Header.Set("Origin", "https://app.example")
+	r.Header.Set("Access-Control-Request-Method", "POST")
+	r.Header.Set("Access-Control-Request-Headers", "authorization, content-type")
+	handler.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("preflight: status = %d, want 200", w.Code)
+	}
+
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+		t.Errorf("preflight: ACAO = %q, want the allowed origin", got)
+	}
+
+	if got := w.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Authorization") {
+		t.Errorf("preflight: ACAH = %q, want Authorization listed", got)
+	}
+
+	// A preflight from an unlisted origin gets no ACAO header.
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodOptions, "/sessions", nil)
+	r.Header.Set("Origin", "https://evil.example")
+	handler.ServeHTTP(w, r)
+
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("unlisted origin: ACAO = %q, want empty", got)
+	}
+
+	// The preflight exemption does not weaken auth on real requests: an
+	// unauthenticated call is still 401, and still carries the CORS header
+	// so the browser can read the error.
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodGet, "/sessions", nil)
+	r.Header.Set("Origin", "https://app.example")
+	handler.ServeHTTP(w, r)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("no bearer token: status = %d, want 401", w.Code)
+	}
+
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+		t.Errorf("401 response: ACAO = %q, want the allowed origin", got)
+	}
+
+	// A bearer token still reaches the handler.
+	w = httptest.NewRecorder()
+	r = httptest.NewRequest(http.MethodGet, "/sessions", nil)
+	r.Header.Set("Origin", "https://app.example")
+	r.Header.Set("Authorization", "Bearer token")
+	handler.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("with bearer token: status = %d, want 200", w.Code)
+	}
+}
