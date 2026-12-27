@@ -321,3 +321,32 @@ func TestRegistryFactoryContract(t *testing.T) {
 		t.Error("factory() with token = nil, want a channel")
 	}
 }
+
+// The hub.verify_token comparison is the subscription handshake's only
+// authentication, so it is compared in constant time. This pins the
+// accept/reject matrix: exact match only.
+func TestHandleWebhookVerifyTokenExactMatch(t *testing.T) {
+	const verifyToken = "verify-me-1234567890"
+
+	t.Setenv("WHATSAPP_VERIFY_TOKEN", verifyToken)
+
+	for _, got := range []string{"", "verify-me", "verify-me-123456789", "verify-me-1234567890x", "VERIFY-ME-1234567890"} {
+		wa := New(channel.ChannelConfig{})
+
+		req := httptest.NewRequest(http.MethodGet, "/?hub.mode=subscribe&hub.verify_token="+got+"&hub.challenge=12345", nil)
+		rw := httptest.NewRecorder()
+
+		if err := wa.HandleWebhook(rw, req); err == nil {
+			t.Errorf("HandleWebhook() with verify token %q = nil error, want rejection", got)
+		}
+	}
+
+	wa := New(channel.ChannelConfig{})
+
+	req := httptest.NewRequest(http.MethodGet, "/?hub.mode=subscribe&hub.verify_token="+verifyToken+"&hub.challenge=12345", nil)
+	rw := httptest.NewRecorder()
+
+	if err := wa.HandleWebhook(rw, req); err != nil {
+		t.Errorf("HandleWebhook() with the exact verify token = %v, want nil", err)
+	}
+}

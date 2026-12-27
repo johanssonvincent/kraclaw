@@ -250,3 +250,27 @@ func TestRegistryFactoryContract(t *testing.T) {
 		t.Error("factory() with config = nil, want a channel")
 	}
 }
+
+// The webhook secret gates prompt injection into the agent (see HandleWebhook
+// doc comment), so the comparison must not short-circuit on the first differing
+// byte. This pins the accept/reject matrix the constant-time compare has to
+// keep: exact match only — prefixes, extensions, case changes and a missing
+// header are all rejected.
+func TestHandleWebhookSecretExactMatch(t *testing.T) {
+	const secret = "s3cret-1234567890"
+
+	t.Setenv("SIGNAL_WEBHOOK_SECRET", secret)
+
+	for _, got := range []string{"", "s", "s3cret", "s3cret-123456789", "s3cret-1234567890x", "S3CRET-1234567890"} {
+		sg := New(channel.ChannelConfig{})
+
+		if err := sg.HandleWebhook(webhookRequest(got)); err == nil {
+			t.Errorf("HandleWebhook() with secret %q = nil error, want rejection", got)
+		}
+	}
+
+	sg := New(channel.ChannelConfig{})
+	if err := sg.HandleWebhook(webhookRequest(secret)); err != nil {
+		t.Errorf("HandleWebhook() with the exact secret = %v, want nil", err)
+	}
+}

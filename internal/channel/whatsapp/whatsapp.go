@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -90,7 +91,9 @@ func (w *WhatsApp) HandleWebhook(rw http.ResponseWriter, req *http.Request) erro
 	challenge := req.URL.Query().Get("hub.challenge")
 
 	if mode == "subscribe" {
-		if token != verifyToken {
+		// Constant-time compare: the verify token is the subscription handshake's
+		// only authentication; != short-circuits on the first differing byte.
+		if subtle.ConstantTimeCompare([]byte(token), []byte(verifyToken)) != 1 {
 			return fmt.Errorf("webhook verification token mismatch")
 		}
 
