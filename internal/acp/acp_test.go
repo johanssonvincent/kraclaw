@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNew(t *testing.T) {
@@ -594,5 +595,67 @@ func TestWriteFile_NoSeparator(t *testing.T) {
 
 	if string(data) != "content" {
 		t.Errorf("content = %q", data)
+	}
+}
+
+// The terminal request carries an optional timeout in seconds. It was passed
+// straight to context.WithTimeout, so an omitted field (0) produced an
+// already-expired context and every default request failed with
+// "context deadline exceeded" before the sandbox was contacted.
+func TestHandleTerminal_TimeoutValidation(t *testing.T) {
+	tests := []struct {
+		name     string
+		body     string
+		wantCode int
+	}{
+		{"omitted timeout takes the default", `{"command":"echo hi","sandbox":"sb"}`, http.StatusInternalServerError},
+		{"negative timeout rejected", `{"command":"echo hi","sandbox":"sb","timeout":-5}`, http.StatusBadRequest},
+		{"oversized timeout rejected", `{"command":"echo hi","sandbox":"sb","timeout":3600}`, http.StatusBadRequest},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, err := New(Config{EnableTerminal: true}, nil, nil)
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/terminal", strings.NewReader(tt.body))
+			r.Header.Set("Content-Type", "application/json")
+			s.handleTerminal(w, r)
+
+			if w.Code != tt.wantCode {
+				t.Errorf("Status = %d, want %d (body: %s)", w.Code, tt.wantCode, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestTerminalTimeout(t *testing.T) {
+	tests := []struct {
+		name    string
+		seconds int
+		want    time.Duration
+		wantErr bool
+	}{
+		{"zero means default", 0, defaultTerminalTimeout, false},
+		{"explicit value honored", 5, 5 * time.Second, false},
+		{"maximum allowed", int(maxTerminalTimeout / time.Second), maxTerminalTimeout, false},
+		{"negative rejected", -1, 0, true},
+		{"above maximum rejected", int(maxTerminalTimeout/time.Second) + 1, 0, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := terminalTimeout(tt.seconds)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("terminalTimeout(%d) error = %v, wantErr %v", tt.seconds, err, tt.wantErr)
+			}
+
+			if got != tt.want {
+				t.Errorf("terminalTimeout(%d) = %v, want %v", tt.seconds, got, tt.want)
+			}
+		})
 	}
 }
