@@ -100,9 +100,13 @@ type ProxyConfig struct {
 	// is required for multi-tenant deployments.
 	GroupTokenSecret string `envconfig:"CREDPROXY_GROUP_TOKEN_SECRET"`
 
-	// Routing selects and fails over providers for proxied requests
-	// (ROUTING_STRATEGY etc.). An empty strategy disables routing and the
-	// proxy honours the requested provider exactly as before.
+	// Routing selects and fails over providers for proxied requests. The
+	// settings nest three levels deep (Proxy → Routing → field), so envconfig
+	// reads them as PROXY_ROUTING_STRATEGY, PROXY_ROUTING_PRIMARY_PROVIDER,
+	// PROXY_ROUTING_FAILOVER_PROVIDERS, ... — a bare ROUTING_STRATEGY is
+	// silently ignored. See TestLoad_ProxyRoutingEnvNames. An empty strategy
+	// disables routing and the proxy honours the requested provider exactly as
+	// before.
 	Routing routing.Config `envconfig:"ROUTING"`
 }
 
