@@ -165,6 +165,13 @@ func (g *Gate) RequiresApproval(action Action) bool {
 // auto-approve pattern match — come back with a terminal status already set.
 func (g *Gate) Submit(req *Request) (*Request, error) {
 	if !g.RequiresApproval(req.Action) {
+		// Nothing to ask the user: the gate is disabled or the action is not
+		// in the gated list. Return a terminal status — callers distinguish
+		// only StatusPending ("ask the user") from StatusApproved, so leaving
+		// Status empty made every ungated request read as a denial.
+		req.Status = StatusApproved
+		req.ApprovedBy = "auto-approval"
+
 		return req, nil
 	}
 
