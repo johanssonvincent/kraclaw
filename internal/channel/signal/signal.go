@@ -3,6 +3,7 @@ package signal
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -78,7 +79,10 @@ func (s *Signal) HandleWebhook(req *http.Request) error {
 		return fmt.Errorf("webhook secret not configured (SIGNAL_WEBHOOK_SECRET)")
 	}
 
-	if req.Header.Get("X-Signal-Webhook-Secret") != secret {
+	// Constant-time compare: the header is the endpoint's only authentication
+	// and != short-circuits on the first differing byte, leaking a byte-by-byte
+	// oracle through response timing.
+	if subtle.ConstantTimeCompare([]byte(req.Header.Get("X-Signal-Webhook-Secret")), []byte(secret)) != 1 {
 		return fmt.Errorf("invalid webhook secret")
 	}
 
