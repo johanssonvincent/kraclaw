@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -640,7 +641,20 @@ func (s *Server) validatePath(path string) (string, error) {
 }
 
 func readFile(path string, maxSize int64) ([]byte, error) {
-	info, err := os.Stat(path)
+	// O_NOFOLLOW: refuse a symlink at the target. validatePath resolves
+	// symlinks when the request arrives, but the file is opened again here, so
+	// an agent that owns the workspace can swap the validated file for a
+	// symlink in between and have the server follow it outside the workspace.
+	// The size check must also read the inode that is actually opened, not a
+	// previous Stat of a path that has since changed.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -649,7 +663,18 @@ func readFile(path string, maxSize int64) ([]byte, error) {
 		return nil, fmt.Errorf("file too large (%d > %d bytes)", info.Size(), maxSize)
 	}
 
-	return os.ReadFile(path)
+	// Read one byte past the cap so a file that grows between Stat and Read is
+	// refused rather than read in full.
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+
+	if int64(len(data)) > maxSize {
+		return nil, fmt.Errorf("file too large (> %d bytes)", maxSize)
+	}
+
+	return data, nil
 }
 
 func writeFile(path string, content string) error {
