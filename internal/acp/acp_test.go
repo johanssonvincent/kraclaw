@@ -596,3 +596,50 @@ func TestWriteFile_NoSeparator(t *testing.T) {
 		t.Errorf("content = %q", data)
 	}
 }
+
+// readFile must not follow a symlink. validatePath resolves symlinks when the
+// request arrives, but the path is then opened again: an agent that owns the
+// workspace can swap a validated file for a symlink in between (TOCTOU) and
+// have the ACP server read a file outside the workspace. Stat-then-ReadFile
+// also checked the size of one inode and read another.
+func TestReadFile_DoesNotFollowSymlink(t *testing.T) {
+	dir := t.TempDir()
+
+	outside := filepath.Join(dir, "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside-workspace"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	data, err := readFile(link, 1<<20)
+	if err == nil {
+		t.Fatalf("readFile(symlink) = %q, nil; want a refusal", data)
+	}
+}
+
+// The size cap applies to the file actually opened, not to a previous Stat.
+func TestReadFile_SizeLimit(t *testing.T) {
+	dir := t.TempDir()
+
+	big := filepath.Join(dir, "big.txt")
+	if err := os.WriteFile(big, []byte(strings.Repeat("x", 64)), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	if _, err := readFile(big, 16); err == nil {
+		t.Error("readFile() over the size limit = nil error, want rejection")
+	}
+
+	data, err := readFile(big, 64)
+	if err != nil {
+		t.Fatalf("readFile() at the size limit = %v, want nil", err)
+	}
+
+	if len(data) != 64 {
+		t.Errorf("readFile() returned %d bytes, want 64", len(data))
+	}
+}
