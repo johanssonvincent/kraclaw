@@ -452,3 +452,38 @@ func TestShouldAutoApproveAnchoredRegex(t *testing.T) {
 		t.Error("^test must not match 'rm -rf latest-test-data' (substring would)")
 	}
 }
+
+// A request that needs no approval is terminal, not denied: Submit's contract
+// is to return a request whose status is already set. Callers (the orchestrator
+// approval-result path and the ACP /terminal handler) treat anything other than
+// StatusApproved as a denial, so an empty status turned every ungated action
+// into "denied".
+func TestSubmit_UngatedActionIsApproved(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+	}{
+		{"gate disabled", Config{Enabled: false, Actions: []Action{ActionFileWrite}}},
+		{"action not gated", Config{Enabled: true, Actions: []Action{ActionFileWrite}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := New(tt.cfg)
+			req := &Request{Action: ActionNetworkRequest, Description: "call an API"}
+
+			got, err := g.Submit(req)
+			if err != nil {
+				t.Fatalf("Submit() error = %v", err)
+			}
+
+			if got.Status != StatusApproved {
+				t.Errorf("Status = %q, want %q", got.Status, StatusApproved)
+			}
+
+			if reqs := g.PendingRequests(req.GroupJID); len(reqs) != 0 {
+				t.Errorf("ungated request left %d pending, want 0", len(reqs))
+			}
+		})
+	}
+}

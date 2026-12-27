@@ -9,6 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/johanssonvincent/kraclaw/internal/approval"
+	"github.com/johanssonvincent/kraclaw/internal/sandbox"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func TestNew(t *testing.T) {
@@ -594,5 +599,42 @@ func TestWriteFile_NoSeparator(t *testing.T) {
 
 	if string(data) != "content" {
 		t.Errorf("content = %q", data)
+	}
+}
+
+// A gate that does not gate terminal_exec must not deny the command: the
+// approval gate's contract is that ungated actions come back approved, and
+// handleTerminal only distinguishes approved from denied. Before the fix the
+// request came back with an empty status and every ungated /terminal call was
+// answered 403 "terminal command denied".
+func TestHandleTerminal_UngatedActionNotDenied(t *testing.T) {
+	gate := approval.New(approval.Config{
+		Enabled: true,
+		Actions: []approval.Action{approval.ActionFileWrite},
+		Timeout: time.Second,
+	})
+
+	sb, err := sandbox.New(fake.NewSimpleClientset(), nil, nil, "default", nil, "", "", "", false, "")
+	if err != nil {
+		t.Fatalf("sandbox.New() error = %v", err)
+	}
+
+	s, err := New(Config{EnableTerminal: true}, sb, gate)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	body := `{"command":"echo hello","sandbox":"test-sandbox"}`
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/terminal", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	s.handleTerminal(w, r)
+
+	if w.Code == http.StatusForbidden {
+		t.Fatalf("Status = 403: ungated terminal command was denied by the approval gate: %s", w.Body.String())
+	}
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("Status = %d, want %d (no sandbox pod in the fake cluster)", w.Code, http.StatusInternalServerError)
 	}
 }
