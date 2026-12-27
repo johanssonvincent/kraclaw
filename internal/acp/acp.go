@@ -593,11 +593,6 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) validatePath(path string) (string, error) {
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return "", fmt.Errorf("invalid path %q: %w", path, err)
-	}
-
 	workspace := s.cfg.WorkspacePath
 	if workspace == "" {
 		workspace = "."
@@ -606,6 +601,20 @@ func (s *Server) validatePath(path string) (string, error) {
 	absWorkspace, err := filepath.Abs(workspace)
 	if err != nil {
 		return "", fmt.Errorf("invalid workspace path %q: %w", workspace, err)
+	}
+
+	// A relative path is workspace-relative: resolving it with filepath.Abs
+	// would anchor it at the process working directory, so "notes.txt" was
+	// rejected as outside the workspace unless the server happened to run in
+	// it. filepath.Join also cleans "..", which the containment check below
+	// then catches.
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(absWorkspace, path)
+	}
+
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid path %q: %w", path, err)
 	}
 
 	// Resolve symlinks and re-check containment: a symlink inside the

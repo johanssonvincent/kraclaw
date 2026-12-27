@@ -596,3 +596,100 @@ func TestWriteFile_NoSeparator(t *testing.T) {
 		t.Errorf("content = %q", data)
 	}
 }
+
+// Relative paths are workspace-relative. They were resolved with
+// filepath.Abs, i.e. against the server process's working directory, so
+// "notes.txt" was rejected as outside the workspace unless the process
+// happened to run inside it — and the default "." used by /files/list and
+// /files/search had the same problem.
+func TestValidatePath_RelativeResolvesAgainstWorkspace(t *testing.T) {
+	workspace := t.TempDir()
+
+	s, err := New(Config{WorkspacePath: workspace}, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	got, err := s.validatePath("notes.txt")
+	if err != nil {
+		t.Fatalf("validatePath(%q) error = %v, want nil", "notes.txt", err)
+	}
+
+	want := filepath.Join(workspace, "notes.txt")
+	if got != want {
+		t.Errorf("validatePath(%q) = %q, want %q", "notes.txt", got, want)
+	}
+
+	got, err = s.validatePath("sub/dir/notes.txt")
+	if err != nil {
+		t.Fatalf("validatePath(%q) error = %v, want nil", "sub/dir/notes.txt", err)
+	}
+
+	if want := filepath.Join(workspace, "sub", "dir", "notes.txt"); got != want {
+		t.Errorf("validatePath(nested) = %q, want %q", got, want)
+	}
+
+	// "." is the default path used by /files/list and /files/search.
+	if got, err := s.validatePath("."); err != nil {
+		t.Fatalf("validatePath(\".\") error = %v, want nil", err)
+	} else if got != workspace {
+		t.Errorf("validatePath(\".\") = %q, want the workspace %q", got, workspace)
+	}
+
+	if _, err := s.validatePath("../escape.txt"); err == nil {
+		t.Error("validatePath(\"../escape.txt\") = nil error, want rejection")
+	}
+
+	if _, err := s.validatePath("/etc/passwd"); err == nil {
+		t.Error("validatePath(\"/etc/passwd\") = nil error, want rejection")
+	}
+}
+
+func TestHandleFilesRead_RelativePath(t *testing.T) {
+	workspace := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(workspace, "notes.txt"), []byte("workspace-relative"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	s, err := New(Config{WorkspacePath: workspace, EnableFileOperations: true, MaxFileSize: 1 << 20}, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/files/read", strings.NewReader(`{"path":"notes.txt"}`))
+	r.Header.Set("Content-Type", "application/json")
+	s.handleFilesRead(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Status = %d, want %d (body: %s)", w.Code, http.StatusOK, w.Body.String())
+	}
+
+	if !strings.Contains(w.Body.String(), "workspace-relative") {
+		t.Errorf("body = %s, want the file contents", w.Body.String())
+	}
+}
+
+// A relative path that escapes through a symlink must still be rejected.
+func TestValidatePath_RelativeSymlinkEscape(t *testing.T) {
+	workspace := t.TempDir()
+	outside := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	if err := os.Symlink(outside, filepath.Join(workspace, "link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	s, err := New(Config{WorkspacePath: workspace}, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	if _, err := s.validatePath("link/secret.txt"); err == nil {
+		t.Error("validatePath(\"link/secret.txt\") = nil error, want rejection")
+	}
+}
