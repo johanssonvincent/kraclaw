@@ -465,3 +465,34 @@ func TestValidate_QueueErrorNamesTheVariable(t *testing.T) {
 		t.Fatalf("error does not name the variable: %v", err)
 	}
 }
+
+// The routing settings are nested under Config.Proxy (PROXY) and their own
+// field (ROUTING), so the envconfig name is PROXY_ROUTING_<FIELD> — not
+// ROUTING_<FIELD> as config.go's comment suggests. Pin the name the binary
+// actually reads so a tag or field rename cannot silently turn the cap off.
+func TestLoad_RoutingMaxRequestBodyBytes(t *testing.T) {
+	t.Setenv("MYSQL_DSN", "user:pass@tcp(localhost:3306)/kraclaw")
+	t.Setenv("AGENT_IMAGE", "registry.local/agent:latest")
+	t.Setenv("AGENT_IMAGE_ANTHROPIC", "registry.local/anthropic:latest")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if cfg.Proxy.Routing.MaxRequestBodyBytes != 64<<20 {
+		t.Errorf("default MaxRequestBodyBytes = %d, want %d", cfg.Proxy.Routing.MaxRequestBodyBytes, 64<<20)
+	}
+
+	t.Setenv("PROXY_ROUTING_MAX_REQUEST_BODY_BYTES", "1048576")
+
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if cfg.Proxy.Routing.MaxRequestBodyBytes != 1048576 {
+		t.Errorf("MaxRequestBodyBytes = %d, want 1048576 from PROXY_ROUTING_MAX_REQUEST_BODY_BYTES", cfg.Proxy.Routing.MaxRequestBodyBytes)
+	}
+}
