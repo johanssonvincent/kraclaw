@@ -425,3 +425,76 @@ func TestRetryHandler_StreamingPreserved(t *testing.T) {
 type testErr struct{}
 
 func (testErr) Error() string { return "test error" }
+
+// The retry handler buffers the request body so a retry can replay it, and it
+// runs outside the credential/host guards. Without a cap, any caller that can
+// reach the proxy — including one with no valid group token — could make it
+// allocate an unbounded buffer before the request is rejected.
+func TestRetryHandler_RejectsOversizedBody(t *testing.T) {
+	r := newTestRouter(t, Config{
+		Strategy:            StrategyFailoverOnly,
+		PrimaryProvider:     provider.ProviderAnthropic,
+		FailoverProviders:   provider.ProviderOpenAI,
+		MaxRetries:          2,
+		MaxRequestBodyBytes: 16,
+	})
+
+	handlerCalled := false
+	h := NewRetryHandler(r, func(w http.ResponseWriter, _ *http.Request) {
+		handlerCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(strings.Repeat("x", 64)))
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want 413", rec.Code)
+	}
+
+	if handlerCalled {
+		t.Error("wrapped handler ran for an oversized body")
+	}
+}
+
+func TestRetryHandler_AllowsBodyAtLimit(t *testing.T) {
+	r := newTestRouter(t, Config{
+		Strategy:            StrategyFailoverOnly,
+		PrimaryProvider:     provider.ProviderAnthropic,
+		MaxRetries:          0,
+		MaxRequestBodyBytes: 16,
+	})
+
+	var seen string
+	h := NewRetryHandler(r, func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		seen = string(body)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	payload := strings.Repeat("x", 16)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(payload))
+	rec := httptest.NewRecorder()
+
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	if seen != payload {
+		t.Errorf("handler saw %d bytes, want %d", len(seen), len(payload))
+	}
+}
+
+func TestWithDefaults_MaxRequestBodyBytes(t *testing.T) {
+	if got := withDefaults(Config{}).MaxRequestBodyBytes; got != defaultMaxRequestBodyBytes {
+		t.Errorf("MaxRequestBodyBytes = %d, want %d", got, defaultMaxRequestBodyBytes)
+	}
+
+	if got := withDefaults(Config{MaxRequestBodyBytes: 5}).MaxRequestBodyBytes; got != 5 {
+		t.Errorf("explicit MaxRequestBodyBytes = %d, want 5 (must not be overwritten)", got)
+	}
+}

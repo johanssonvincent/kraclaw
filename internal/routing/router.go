@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -36,6 +37,11 @@ const (
 	// StrategyFailoverOnly uses primary provider with failover on error.
 	StrategyFailoverOnly Strategy = "failover_only"
 )
+
+// defaultMaxRequestBodyBytes is the retry handler's body buffer cap when
+// MaxRequestBodyBytes is unset: 64 MiB, above Anthropic's 32 MiB request limit
+// and large enough for a multi-image request, but bounded.
+const defaultMaxRequestBodyBytes = 64 << 20
 
 // Config holds routing configuration.
 type Config struct {
@@ -70,6 +76,12 @@ type Config struct {
 	// selection compares (provider, model) costs; without a model the
 	// cheapest entry across all models wins.
 	Model string `envconfig:"MODEL"`
+
+	// MaxRequestBodyBytes caps the request body the retry handler buffers so a
+	// failed attempt can be replayed. The buffer is allocated before the
+	// credential and host guards run, so it must be bounded: a body over the
+	// cap is refused with 413 instead of being read into memory.
+	MaxRequestBodyBytes int64 `envconfig:"MAX_REQUEST_BODY_BYTES" default:"67108864"`
 }
 
 // ProviderCost holds cost information for a provider/model.
@@ -158,6 +170,10 @@ func New(cfg Config, registry *provider.Registry) (*Router, error) {
 
 // withDefaults applies the envconfig defaults to a zero-value Config.
 func withDefaults(cfg Config) Config {
+	if cfg.MaxRequestBodyBytes == 0 {
+		cfg.MaxRequestBodyBytes = defaultMaxRequestBodyBytes
+	}
+
 	if cfg.MaxRetries == 0 {
 		cfg.MaxRetries = 2
 	}
@@ -554,10 +570,25 @@ func (h *RetryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		var err error
 
-		bodyBytes, err = io.ReadAll(r.Body)
+		// Bound the buffer: this read happens before the credential and host
+		// guards run, so an unauthenticated caller must not be able to make
+		// the proxy allocate an arbitrarily large slice.
+		limited := http.MaxBytesReader(w, r.Body, h.router.cfg.MaxRequestBodyBytes)
+
+		bodyBytes, err = io.ReadAll(limited)
 		_ = r.Body.Close()
 
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w,
+					fmt.Sprintf("request body exceeds %d bytes", maxErr.Limit),
+					http.StatusRequestEntityTooLarge,
+				)
+
+				return
+			}
+
 			http.Error(w, fmt.Sprintf("failed to read request body: %v", err), http.StatusBadRequest)
 
 			return
