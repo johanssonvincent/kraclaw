@@ -465,3 +465,74 @@ func TestValidate_QueueErrorNamesTheVariable(t *testing.T) {
 		t.Fatalf("error does not name the variable: %v", err)
 	}
 }
+
+// The routing knobs are nested three levels deep (Config.Proxy → ProxyConfig.
+// Routing → routing.Config fields). envconfig joins the levels, so the names
+// the binary reads are PROXY_ROUTING_<FIELD>. config.go documented
+// "ROUTING_STRATEGY etc.", which has no effect: setting it leaves the strategy
+// at the default. Pin every name so the doc and the code cannot drift again.
+func TestLoad_ProxyRoutingEnvNames(t *testing.T) {
+	t.Setenv("MYSQL_DSN", "user:pass@tcp(localhost:3306)/kraclaw")
+	t.Setenv("AGENT_IMAGE", "registry.local/agent:latest")
+	t.Setenv("AGENT_IMAGE_ANTHROPIC", "registry.local/anthropic:latest")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-test")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if cfg.Proxy.Routing.Strategy != "failover_only" {
+		t.Errorf("default routing strategy = %q, want %q", cfg.Proxy.Routing.Strategy, "failover_only")
+	}
+
+	// ROUTING_STRATEGY — the name config.go used to document — does not reach
+	// the setting: the nested field prefix is PROXY_ROUTING.
+	t.Setenv("ROUTING_STRATEGY", "round_robin")
+
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if cfg.Proxy.Routing.Strategy != "failover_only" {
+		t.Fatalf("ROUTING_STRATEGY reached Proxy.Routing.Strategy (%q): update config.go and this test", cfg.Proxy.Routing.Strategy)
+	}
+
+	for k, v := range map[string]string{
+		"PROXY_ROUTING_STRATEGY":             "round_robin",
+		"PROXY_ROUTING_PRIMARY_PROVIDER":     "openai",
+		"PROXY_ROUTING_FAILOVER_PROVIDERS":   "anthropic,google",
+		"PROXY_ROUTING_MAX_RETRIES":          "4",
+		"PROXY_ROUTING_HEALTH_CHECK_TIMEOUT": "9s",
+		"PROXY_ROUTING_UNHEALTHY_THRESHOLD":  "5",
+		"PROXY_ROUTING_HEALTHY_THRESHOLD":    "3",
+		"PROXY_ROUTING_COST_OPTIMIZED":       "true",
+		"PROXY_ROUTING_MODEL":                "claude-sonnet-4-6",
+	} {
+		t.Setenv(k, v)
+	}
+
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	got := cfg.Proxy.Routing
+
+	if got.Strategy != "round_robin" || got.PrimaryProvider != "openai" || got.FailoverProviders != "anthropic,google" {
+		t.Errorf("strategy/primary/failover = %q/%q/%q, want round_robin/openai/anthropic,google",
+			got.Strategy, got.PrimaryProvider, got.FailoverProviders)
+	}
+
+	if got.MaxRetries != 4 || got.UnhealthyThreshold != 5 || got.HealthyThreshold != 3 || !got.EnableCostOptimization {
+		t.Errorf("thresholds/cost = maxRetries %d, unhealthy %d, healthy %d, costOptimized %v",
+			got.MaxRetries, got.UnhealthyThreshold, got.HealthyThreshold, got.EnableCostOptimization)
+	}
+
+	if got.Model != "claude-sonnet-4-6" {
+		t.Errorf("model = %q, want claude-sonnet-4-6", got.Model)
+	}
+
+	if got.HealthCheckTimeout != 9*time.Second {
+		t.Errorf("health check timeout = %s, want 9s", got.HealthCheckTimeout)
+	}
+}
