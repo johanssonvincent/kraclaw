@@ -20,6 +20,18 @@ import (
 	"github.com/johanssonvincent/kraclaw/internal/sandbox"
 )
 
+const (
+	// defaultTerminalTimeout is the /terminal command timeout when the request
+	// omits the timeout field: 0 is "unset", not "already expired", so it must
+	// be replaced before it reaches context.WithTimeout.
+	defaultTerminalTimeout = 30 * time.Second
+
+	// maxTerminalTimeout caps the per-request timeout. It matches the HTTP
+	// server's WriteTimeout, so a command allowed to run longer would still
+	// have its response cut off.
+	maxTerminalTimeout = 120 * time.Second
+)
+
 type Config struct {
 	Enabled              bool   `envconfig:"ACP_ENABLED" default:"false"`
 	ListenAddr           string `envconfig:"ACP_LISTEN_ADDR" default:"127.0.0.1:6118"`
@@ -482,6 +494,16 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resolve the timeout before anything else is awaited: 0 means "unset" (an
+	// omitted field) and must not reach context.WithTimeout as an already
+	// expired deadline; a negative or oversized value is a bad request.
+	timeout, err := terminalTimeout(req.Timeout)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("invalid timeout: %v", err), http.StatusBadRequest)
+
+		return
+	}
+
 	if s.sandbox == nil {
 		http.Error(w, "sandbox controller not configured", http.StatusInternalServerError)
 
@@ -517,7 +539,7 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(req.Timeout)*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
 	output, err := s.sandbox.ExecInPod(ctx, req.Sandbox, req.Command)
@@ -637,6 +659,24 @@ func (s *Server) validatePath(path string) (string, error) {
 	}
 
 	return absPath, nil
+}
+
+// terminalTimeout converts the request's timeout field (seconds) into a
+// duration. A zero field is "unset" and takes defaultTerminalTimeout; negative
+// and above-maximum values are rejected.
+func terminalTimeout(seconds int) (time.Duration, error) {
+	maxSeconds := int(maxTerminalTimeout / time.Second)
+
+	switch {
+	case seconds == 0:
+		return defaultTerminalTimeout, nil
+	case seconds < 0:
+		return 0, fmt.Errorf("timeout must not be negative (got %d seconds)", seconds)
+	case seconds > maxSeconds:
+		return 0, fmt.Errorf("timeout %ds exceeds the %ds maximum", seconds, maxSeconds)
+	default:
+		return time.Duration(seconds) * time.Second, nil
+	}
 }
 
 func readFile(path string, maxSize int64) ([]byte, error) {
